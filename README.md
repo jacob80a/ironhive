@@ -28,6 +28,31 @@ The app never overwrites the template's weight formulas. If you lift a different
 
 To start another program, do the same steps in the new spreadsheet, then change the URL and key in **Settings**.
 
+## Skip, swap or add an exercise
+
+For a day at home, or when a machine is taken.
+
+- **Before you start:** tap a lift on the home screen, then **Do another exercise instead** or **Skip it this time**. **Add an exercise** is at the end of the list.
+- **During the workout:** open the menu at the top right. You can swap or skip the lift you are on, stop early and keep the sets you did, or add an exercise.
+- **Afterwards:** open the day from **All days** to correct, remove or add one.
+
+Pick from the list, narrow it to exercises without machines, search it, or type a name of your own. Exercises you did before come up first, with the sets, reps and weight you used last time.
+
+Your program does not change. The app leaves that lift's cell in the plan empty, and the template then keeps the same training max for the next week. What you did instead goes in the Sets tab.
+
+## Everything is in your spreadsheet
+
+If the app or your phone is gone, open the app again, enter the URL and key, and everything comes back.
+
+| What | Where |
+| --- | --- |
+| Reps on the last set, and "Used 300 lb." notes | Your training tab |
+| Every set, with skipped, swapped and added exercises | Sets |
+| Cardio | Cardio |
+| Rest times, in seconds. You can change them here or in the app | App settings |
+
+To see the URL and key again, run `setup` in Extensions > Apps Script. Only a workout you are in the middle of, and entries waiting for a signal, are on the phone alone.
+
 ## Which version you have
 
 Open **Settings**. The date and time under the title say when the version on your phone was finished. After an update, open the app twice: the first time downloads it, the second time shows it.
@@ -73,10 +98,15 @@ Each training day keeps its own place in the program, so a missed workout is not
 
 ## Progress
 
-Tap **Progress** on the home screen for a training calendar, strength charts by week, last sets against their targets, weekly volume and best sets. The dates come from the Sets and Cardio tabs in your sheet.
+Tap **Progress** on the home screen. The card at the top says whether you are on track, in one line:
+
+- **Workouts** compares what you have done with the days your plan had since your first workout. Being behind on two or more from the last four weeks counts as behind. The bar shows all workouts in the program, with a mark for where the plan would be today, and the date you finish.
+- **Lifts** compares the last three hard weeks with their targets. Beating them by one or more on average is ahead. Missing two of the three, or falling two or more short in total, is behind. Easy weeks do not count. A lift you skipped or swapped the last two times is on hold.
+
+Below it are the training calendar, every main lift with its trend, strength by week, last sets against their targets, weekly volume, cardio and best sets. Tap a lift to see its chart, and slide a finger over a chart to read a week. The dates come from the Sets and Cardio tabs in your sheet.
 
 - Planned days follow the number of training days in your plan. For four days they are Monday, Tuesday, Thursday and Friday. Training on another day in the same week, or up to two days before, makes up for one, so it does not count as missed. On a day off, a workout you still have to do from this week shows as planned for today.
-- Estimated 1-rep max uses the Epley formula: weight x (1 + reps / 30).
+- Estimated 1-rep max uses the Epley formula: weight x (1 + reps / 30). Single weeks jump around, so the line is the average of three.
 
 ## Updating the script
 

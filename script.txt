@@ -5,7 +5,9 @@
  * 2. Deploy > New deployment > Web app. Execute as: Me. Access: Anyone.
  * Optional, for a Garmin watch: add your Garmin key as GARMIN_KEY in Project Settings > Script Properties. Never paste it in this code.
  */
-const CARDIO = 'Cardio', SETS = 'Sets';
+const CARDIO = 'Cardio', SETS = 'Sets', SETTINGS = 'App settings', SKIPPED = 'Skipped';
+/** Rest times by the name they have in the App settings tab. You can also change the seconds there. */
+const RESTS = { main: 'Rest: squat, bench, deadlift, OHP', aux: 'Rest: other big lifts', acc: 'Rest: accessories', warm: 'Rest: warm-ups' };
 /** What each column holds, by its heading. The app has the same list. */
 const HEADS = {
   weight: /^weight$/i, norm: /^reps( per( normal)? set)?$/i, goal: /^(set goal|sets)$/i, notes: /^notes$/i,
@@ -37,7 +39,7 @@ function planTabs(ss) {
   let builder = false;
   ss.getSheets().forEach(sh => {
     const name = sh.getName();
-    if (name === CARDIO || name === SETS || sh.getLastRow() < 3 || sh.getLastColumn() < 3) return;
+    if (name === CARDIO || name === SETS || name === SETTINGS || sh.getLastRow() < 3 || sh.getLastColumn() < 3) return;
     if (!sh.getRange(1, 1, 1, 3).getDisplayValues()[0].some(v => /^week 1$/i.test(v.trim()))) return;
     const days = sh.getRange(1, 1, sh.getLastRow(), 1).getDisplayValues().filter(r => /^day \d+$/i.test(r[0].trim())).length;
     if (days) found.push({ name: name, days: days, hidden: sh.isSheetHidden() });
@@ -97,7 +99,34 @@ function setsTab(ss) {
     s.getRange(1, 1, 1, 7).setValues([['ID', 'Date', 'Week', 'Day', 'Exercise', 'Weight', 'Reps each set']]).setFontWeight('bold');
     s.setFrozenRows(1);
   }
+  if (s.getMaxColumns() < 8) s.insertColumnsAfter(s.getMaxColumns(), 8 - s.getMaxColumns());
+  const head = s.getRange(1, 8).getDisplayValue();
+  if (head !== 'Instead of') {
+    if (head) s.insertColumnsAfter(7, 1); // a column of your own moves over
+    s.getRange(1, 8).setValue('Instead of').setFontWeight('bold');
+  }
   return s;
+}
+/** Rest times in seconds, or null while there is no App settings tab. The app then sends the ones it has. */
+function readRests(ss) {
+  const sh = ss.getSheetByName(SETTINGS), out = {};
+  if (!sh) return null;
+  const rows = sh.getRange(1, 1, Math.max(1, sh.getLastRow()), 2).getValues();
+  for (const k in RESTS) { const row = rows.find(r => String(r[0]).trim() === RESTS[k]), n = row ? Number(row[1]) : 0; if (n >= 5 && n <= 3600) out[k] = Math.round(n); }
+  return out;
+}
+function saveRests(ss, op) {
+  const list = Object.keys(RESTS).filter(k => op.rests && op.rests[k] != null).map(k => [k, Math.round(num(op.rests[k], 5, 3600, 'rest time'))]);
+  let sh = ss.getSheetByName(SETTINGS);
+  if (!sh) {
+    sh = ss.insertSheet(SETTINGS, ss.getSheets().length);
+    sh.getRange(1, 1, 1, 2).setValues([['Setting', 'Seconds']]).setFontWeight('bold');
+  }
+  list.forEach(x => {
+    const names = sh.getRange(1, 1, sh.getLastRow(), 1).getDisplayValues(), i = names.findIndex(r => r[0].trim() === RESTS[x[0]]);
+    if (i >= 0) sh.getRange(i + 1, 2).setValue(x[1]);
+    else sh.getRange(sh.getLastRow() + 1, 1, 1, 2).setValues([[RESTS[x[0]], x[1]]]);
+  });
 }
 
 /** Run this if you ever lose your phone. Then run setup() for a new key. */
@@ -132,12 +161,18 @@ function doPost(e) {
         // One entry the sheet cannot take must not hold up the others. The app shows it to you.
         const bad = [];
         (req.ops || []).slice(0, 100).forEach((op, i) => {
-          try { if (op.type === 'cardio') saveCardio(ss, op); else saveLift(ss, op); }
+          try {
+            if (op.type === 'cardio') saveCardio(ss, op);
+            else if (op.type === 'own' || op.type === 'skip') saveOther(ss, op);
+            else if (op.type === 'drop') dropOther(ss, op);
+            else if (op.type === 'rests') saveRests(ss, op);
+            else saveLift(ss, op);
+          }
           catch (err) { bad.push({ i: i, message: String(err && err.message || err) }); }
         });
         SpreadsheetApp.flush();
         const tabs = planTabs(ss), pick = n => tabs.find(t => t.name === n), tab = (pick(req.tab) || pick('4x') || tabs[0]).name;
-        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY') };
+        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 2, rests: readRests(ss) };
       } finally { lock.releaseLock(); }
     }
   } catch (err) {
@@ -160,8 +195,8 @@ function readCardio(ss) {
 function readSets(ss) {
   const sh = setsTab(ss), n = sh.getLastRow();
   if (n < 2) return [];
-  return sh.getRange(2, 1, n - 1, 7).getValues().filter(r => r[0] !== '')
-    .map(r => [String(r[0]), new Date(r[1]).getTime() || 0, Number(r[2]), Number(r[3]), String(r[4]), typeof r[5] === 'number' ? r[5] : String(r[5]), String(r[6])]);
+  return sh.getRange(2, 1, n - 1, 8).getValues().filter(r => r[0] !== '')
+    .map(r => [String(r[0]), new Date(r[1]).getTime() || 0, Number(r[2]), Number(r[3]), String(r[4]), typeof r[5] === 'number' ? r[5] : String(r[5]), String(r[6]), String(r[7])]);
 }
 
 function num(v, min, max, what) {
@@ -218,10 +253,39 @@ function saveLift(ss, op) {
   if (!max && col.goal && op.goal && !shown(sh.getRange(row, col.goal))) sh.getRange(row, col.goal).setValue(num(op.goal, 1, 40, 'sets'));
   kinds.forEach(k => values[k].forEach((v, i) => sh.getRange(row + i, col[k]).setValue(v)));
 
-  const log = setsTab(ss), id = tab + ' ' + week + '-' + row, at = find(log, 1, id) || (tab === '4x' ? find(log, 1, week + '-' + row) : 0);
-  const date = op.fix && at ? log.getRange(at, 2).getValues()[0][0] : when; // a correction keeps the day it was lifted
-  const used = op.body ? 'BW' : weights.length > 1 ? "'" + weights.map(w => w === null ? '?' : w).join(', ') : weights[0] === null ? '' : weights[0];
-  log.getRange(at || log.getLastRow() + 1, 1, 1, 7).setValues([[text(id), date, week, day, text(name), used, sets.join(', ')]]);
+  logRow(ss, op, [when, week, day, text(name), op.body ? 'BW' : weights.length > 1 ? "'" + weights.map(w => w === null ? '?' : w).join(', ') : weights[0] === null ? '' : weights[0], sets.join(', '), '']);
+}
+/** One line in the Sets tab for each lift of each week. Saving the same lift again replaces its line. */
+function logRow(ss, op, line) {
+  const log = setsTab(ss), at = logAt(log, op);
+  if (op.fix && at) line[0] = log.getRange(at, 2).getValues()[0][0]; // a correction keeps the day it was lifted
+  log.getRange(at || log.getLastRow() + 1, 1, 1, 8).setValues([[text(logId(op))].concat(line)]);
+}
+function logId(op) { return (op.tab || '4x') + ' ' + op.week + '-' + op.row; }
+function logAt(log, op) { return find(log, 1, logId(op)) || ((op.tab || '4x') === '4x' ? find(log, 1, op.week + '-' + op.row) : 0); }
+
+/**
+ * Anything you did that is not in the plan: a planned lift you skipped, another exercise instead of it, or an extra one.
+ * It goes in the Sets tab only. The plan stays as it is, so your maxes wait for the next time you do the lift.
+ */
+function saveOther(ss, op) {
+  const sh = ss.getSheetByName(op.tab), skip = op.type === 'skip', extra = /^d[1-7]-\d{1,3}$/.test(op.row), of = String(skip ? op.name : op.instead || '');
+  if (!sh || [CARDIO, SETS, SETTINGS].includes(op.tab)) throw new Error('The ' + op.tab + ' tab is missing');
+  const week = num(op.week, 1, 200, 'week'), day = num(op.day, 1, 7, 'day'), when = new Date(num(op.at, 1e12, 1e14, 'time'));
+  if (week % 1 || day % 1 || !String(op.name || '').trim() || extra && skip) throw new Error('Bad entry');
+  if (!extra) {
+    const row = num(op.row, 3, sh.getLastRow(), 'row');
+    if (row % 1 || !of || sh.getRange(row, 1).getDisplayValue().trim() !== of) throw new Error('The sheet layout changed: expected ' + of + ' on row ' + row + ' of ' + op.tab);
+  }
+  const sets = skip ? [] : (op.sets || []).slice(0, 40).map(x => num(x, 0, 1000, 'set'));
+  if (!skip && !sets.length) throw new Error('Bad entry');
+  logRow(ss, op, [when, week, day, text(String(op.name).trim().slice(0, 60)), skip ? '' : op.body ? 'BW' : num(op.weight, 0, 2000, 'weight'), skip ? SKIPPED : sets.join(', '), extra ? '' : skip ? '' : text(of)]);
+}
+/** Takes a skip, a swap or an extra exercise back out. A lift from the plan is never removed. */
+function dropOther(ss, op) {
+  const log = setsTab(ss), at = logAt(log, op); if (!at) return;
+  const r = log.getRange(at, 1, 1, 8).getDisplayValues()[0];
+  if (r[6] === SKIPPED || r[7] || /-d[1-7]-\d+$/.test(r[0])) log.deleteRow(at);
 }
 
 function saveCardio(ss, op) {

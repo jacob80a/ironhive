@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-25 23:29';
+const RELEASED = '2026-12-26 07:19';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -18,11 +18,14 @@ let grid = LS.get('grid', []);        // the training tab as shown in the sheet
 let tabs = LS.get('tabs', []);        // every training tab in the sheet: [{ name, days }]
 let cardio = LS.get('cardio', []);
 let garmin = LS.get('garmin', null);  // null: not set up. Otherwise { on: true, at, message } from the last time it was asked
-let log = LS.get('log', []);          // every logged lift with its date: [id, time, week, day, name, weight, 'reps, reps'], id is 'tab week-row'
+let log = LS.get('log', []);          // every logged lift with its date: [id, time, week, day, name, weight, 'reps, reps', instead of], id is 'tab week-row'
 log = named(log);
 let queue = LS.get('queue', []);      // entries not yet confirmed by the sheet
 let S = LS.get('session', null);      // the workout in progress
 if (S && S.v !== 2) S = null;         // kept by an older version of the app
+if (S) { S.own ??= {}; S.off ??= {}; }
+let prep = LS.get('prep', null);      // changes to a workout you have not started yet: { tab, week, day, off, own }
+let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
 let refused = [];                     // entries the sheet would not take: [{ op, message }]
 let view = 'home', syncing = false, problem = '', past = [], wake = null, audio = null, ticker = 0, rang = false;
@@ -128,13 +131,16 @@ function lift(row, week) {
   const yes = v('all'), n = k => num(v(k));
   L.got = q ? q.got || { last: q.reps } : { last: { last: n('last') }, sets: { sets: n('sets') }, rir: { sets: n('sets'), rir: n('rir') }, all: { all: /^y/i.test(yes) ? 'yes' : /^n/i.test(yes) ? 'no' : null }, good: { good: n('good') }, total: { total: n('total') }, each: { each: sets.map(i => num(v('each', i))) } }[x.kind];
   L.done = x.kind === 'each' ? !!L.got.each?.some(r => r != null) : L.got[x.kind === 'rir' ? 'sets' : x.kind] != null;
+  L.off = !L.done && otherwise(logId(tab(), week, row)) || null; // the log line of what happened instead: skipped, or another exercise
   L.easy = x.tm && (x.kind === 'last' ? L.target : x.kind === 'sets' || x.kind === 'rir' ? L.aim : 0) == null; // a deload has no target
   return L;
 }
 const goalText = L => L.lo === L.hi ? String(L.lo) : `${L.lo}-${L.hi}`;
 const weightText = L => L.body ? 'Body weight' : [L.weight].flat().every(w => w == null) ? 'Pick a weight' : `${[L.weight].flat().map(w => w ?? '?').join('/')} ${each(L.name)}`;
+const setsText = (w, reps) => reps.length > 1 && reps.every(r => r === reps[0]) ? `${w} \u00d7 ${reps[0]}, ${some(reps.length, 'set')}` : `${w} \u00d7 ${reps.join(', ')}`;
 /** What was logged, in a few words. */
 function tally(L) {
+  if (L.own) return setsText(L.body ? 'BW' : L.weight, L.got.own);
   const w = L.body ? 'BW' : L.weight ?? '?', g = L.got, x = `${w} \u00d7 ${L.norm ?? '?'}`;
   switch (L.kind) {
     case 'last': return `${w} \u00d7 ${g.last}`;
@@ -158,11 +164,13 @@ function margin(L) {
   return null;
 }
 const mains = (w, d) => dayLifts(d).filter(x => x.main).map(x => lift(x.row, w));
-const complete = (w, d) => { const m = mains(w, d); return m.length > 0 && m.every(x => x.done); };
+/** A main lift counts as dealt with when you did it, skipped it or did another exercise instead. */
+const dealt = x => x.done || !!x.off;
+const complete = (w, d) => { const m = mains(w, d); return m.length > 0 && m.every(dealt); };
 const deload = w => days().some(d => mains(w, d).some(L => L.easy));
 /** The week to do next for one training day: the one after its last, or that same one while it is unfinished. */
 function weekOf(d) {
-  const W = plan().weeks; let w = W; while (w && !mains(w, d).some(x => x.done)) w--;
+  const W = plan().weeks; let w = W; while (w && !mains(w, d).some(dealt)) w--;
   return w && !complete(w, d) ? w : w < W ? w + 1 : null;
 }
 /** When each finished workout began: Map of training day to dates. */
@@ -203,6 +211,7 @@ let want = null;                      // another day picked on the home screen: 
 const upNow = () => (want?.on === today() && turns().find(x => x.d === want.d)) || due();
 /** What to say about a logged lift. The sheet does the math; this only says which way it will go. */
 function verdict(L) {
+  if (L.own) return { ok: true, t: L.instead ? `Instead of ${L.instead}. Your plan stays the same.` : 'Extra exercise logged.' };
   const d = margin(L), g = L.got, up = 'Your max goes up.', down = 'Your max comes down.';
   if (L.easy) return { ok: true, t: 'Deload done.' };
   if (L.kind === 'all') return g.all === 'yes' ? { ok: true, hit: true, t: 'All sets done. It gets harder next time.' } : { ok: false, t: 'Same again next time.' };
@@ -218,26 +227,40 @@ function verdict(L) {
 }
 /** Turns the reps of every set into what this program wants written in the sheet. */
 function outcome(L, reps, left) {
+  if (L.own) return { own: reps };
   const full = reps.filter((r, i) => r >= (nth(L.norm, i) ?? 0)).length;
   return { last: { last: reps.at(-1) }, sets: { sets: full }, rir: left == null ? { sets: full } : { sets: full, rir: left }, all: { all: full >= L.lo ? 'yes' : 'no' }, good: { good: full }, total: { total: reps.reduce((a, b) => a + b, 0) }, each: { each: Array.from({ length: L.rows }, (_, i) => reps[i] ?? 0) } }[L.kind];
 }
 
 /* ---------- the dated log ---------- */
 const logId = (t, week, row) => `${t || '4x'} ${week}-${row}`;
+const SKIPPED = 'Skipped', LOGGED = new Set(['lift', 'own', 'skip', 'drop']);
 /** Adds one saved lift to the log. A correction keeps the day it was lifted. */
 function putLog(rows, o) {
-  const id = logId(o.tab, o.week, o.row), old = rows.find(r => r[0] === id);
-  return [...rows.filter(r => r !== old), [id, o.fix && old ? old[1] : o.at, o.week, o.day, o.name, o.body ? 'BW' : Array.isArray(o.weight) ? o.weight.map(w => w ?? '?').join(', ') : o.weight ?? '', o.sets.join(', ')]];
+  const id = logId(o.tab, o.week, o.row), old = rows.find(r => r[0] === id), rest = rows.filter(r => r !== old), skip = o.type === 'skip';
+  if (o.type === 'drop') return rest;
+  return [...rest, [id, o.fix && old ? old[1] : o.at, o.week, o.day, o.name, skip ? '' : o.body ? 'BW' : Array.isArray(o.weight) ? o.weight.map(w => w ?? '?').join(', ') : o.weight ?? '', skip ? SKIPPED : o.sets.join(', '), o.type === 'own' && o.instead || '']];
 }
-const addLifts = (rows, ops) => ops.filter(o => o.type === 'lift').reduce((a, o) => putLog(a, o), rows);
+const addLifts = (rows, ops) => ops.filter(o => LOGGED.has(o.type)).reduce((a, o) => putLog(a, o), rows);
 const logNow = () => addLifts(log, queue);
+/** Extra exercises have a day and a number where a lift from the plan has its row: '4x 1-d4-1'. */
+const isExtra = id => / \d+-d\d-\d+$/.test(id), repsOf = r => r[6].split(',').map(Number).filter(Number.isFinite);
+let aside = {};
+/** The log line of what you did instead of a planned lift, or undefined. */
+function otherwise(id) {
+  if (aside.log !== log || aside.queue !== queue || aside.n !== queue.length) aside = { log, queue, n: queue.length, map: new Map(logNow().filter(r => r[6] === SKIPPED || r[7]).map(r => [r[0], r])) };
+  return aside.map.get(id);
+}
 
 /* ---------- talking to the sheet ---------- */
+/** An older script in the sheet does not know every kind of entry. Those wait on the phone until you paste in the new one. */
+const sendable = o => script >= 2 || o.type === 'lift' || o.type === 'cardio';
 async function sync() {
   if (!conn || syncing) return;
   if (conn.demo) return demoSync();
   syncing = true; paintSync();
-  const sent = queue.slice(), asked = conn;
+  // The script takes 100 entries at a time. The ones it refused before go last, so they never hold up the others.
+  const again = o => refused.some(b => b.op === o), ready = queue.filter(sendable), sent = [...ready.filter(o => !again(o)), ...ready.filter(again)].slice(0, 100), asked = conn;
   try {
     const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 30000);
     let res;
@@ -247,19 +270,26 @@ async function sync() {
     const text = await res.text(); let j;
     try { j = JSON.parse(text); } catch { throw { code: 'deploy' }; }
     if (!j.ok) throw { code: j.code, message: j.message };
-    refused = (j.bad || []).map(b => ({ op: sent[b.i], message: b.message })).filter(b => queue.includes(b.op));
+    refused = [...refused.filter(b => !sent.includes(b.op)), ...(j.bad || []).map(b => ({ op: sent[b.i], message: b.message }))].filter(b => queue.includes(b.op));
     queue = queue.filter(o => !sent.includes(o) || refused.some(b => b.op === o)); LS.set('queue', queue);
     if (conn !== asked) { syncing = false; return sync(); } // you picked another tab or sheet while this was on its way
     tabs = j.tabs || []; LS.set('tabs', tabs);
     // With one training tab there is nothing to choose. With more, you are asked once.
-    const mine = tabs.length === 1 ? tabs[0].name : tabs.some(t => t.name === conn.tab) ? conn.tab : undefined;
+    // On a new phone, the tab you logged in last says which one is yours.
+    const newest = conn.tab ? '' : (j.log || []).reduce((a, r) => !a || r[1] > a[1] ? r : a, null)?.[0].replace(/ \S+$/, ''), mine = tabs.length === 1 ? tabs[0].name : [conn.tab, newest].find(n => tabs.some(t => t.name === n));
     if (mine !== conn.tab) { conn = { ...conn, tab: mine }; LS.set('conn', conn); if (mine) S = S && S.tab !== mine ? null : S; }
     // An older script does not send the log, so this phone keeps its own.
     grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
     garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
+    script = j.can || 1; LS.set('script', script);
+    // The sheet keeps your rest times. The first time, it gets the ones from this phone.
+    if (script >= 2 && !queue.some(o => o.type === 'rests')) {
+      if (j.rests) { rests = { ...rests, ...j.rests }; LS.set('rests', rests); }
+      else { queue = [...queue, restsOp()]; LS.set('queue', queue); }
+    }
     problem = '';
     syncing = false;
-    if (queue.some(o => !sent.includes(o))) return sync(); // saved while this was on its way
+    if (mine && j.tab && j.tab !== mine || queue.some(o => !sent.includes(o) && sendable(o) && !again(o))) return sync(); // another tab, or saved while this was on its way
   } catch (e) {
     problem = e.code === 'key' ? 'The key does not match. Check it in Settings.'
       : e.code === 'deploy' ? 'Google did not accept the request. Check that the script is deployed with access set to Anyone.'
@@ -284,24 +314,25 @@ async function askGarmin() {
     if (view === 'home' || view === 'progress' || view === 'settings' && !document.activeElement?.matches('input')) draw();
   } catch { asking = Date.now() - 12e4; /* no signal: ask again in a minute */ }
 }
+const restsOp = () => ({ type: 'rests', name: 'Rest times', rests: { ...rests } });
 const garminText = () => !garmin ? '' : garmin.message || 'Cardio from your Garmin is added when you open the app.';
 const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress') draw(); else paintSync(); };
-/** Sample plan and five and a half weeks of made-up training, for people who have not connected a spreadsheet. Nothing leaves the phone. */
+/** Sample plan and six weeks of made-up training up to yesterday, for people who have not connected a spreadsheet. Nothing leaves the phone. */
 function demoStart() {
   const G = Array.from({ length: 49 }, () => Array(148).fill('')), over = [1, 2, 0, 3, -1, 2], WEEKS = 21, TRAIN = [0, 1, 3, 4];
   const shift = d => d <= -2 ? -5 : d === -1 ? -2 : d >= 5 ? 3 : d * 0.5; // the template's own percentages
   for (let w = 0; w < WEEKS; w++) { G[0][1 + w * 7] = 'Week ' + (w + 1); ['Weight', 'Reps per normal set', 'Rep out target', 'Set goal', 'Reps on last set', 'Video', 'Notes'].forEach((t, i) => { G[1][1 + w * 7 + i] = t; }); }
   // One seven-week block: share of the max, reps in normal sets, reps to beat. Each later block is heavier for fewer reps.
   const block = [[.7, 5, 10], [.75, 4, 8], [.8, 3, 6], [.725, 5, 9], [.775, 4, 7], [.825, 3, 5], [.6, 5, 0]], lighter = [[.6, 7, 14], [.65, 6, 12], [.7, 5, 10], [.625, 7, 13], [.675, 6, 11], [.725, 5, 9], [.5, 5, 0]];
-  // Four planned days a week from six weeks ago, with one of them missed.
-  const from = addDays(monday(new Date()), -42), days = Array.from({ length: 24 }, (_, i) => addDays(from, Math.floor(i / 4) * 7 + TRAIN[i % 4])).filter((_, i) => i !== 10);
+  // Each training day on its own weekday from six weeks ago up to yesterday, with one of them missed.
+  const from = addDays(monday(new Date()), -42), gone = d => iso(d) < today(), slots = TRAIN.map((n, i) => Array.from({ length: 7 }, (_, w) => addDays(from, w * 7 + n)).filter((d, w) => gone(d) && !(i === 2 && w === 2)));
   log = [];
   const put = (r, name, max, sets, acc) => {
     const day = r < 16 ? 1 : r < 29 ? 2 : r < 40 ? 3 : 4; let tm = max;
     G[r - 1][0] = name; if (!acc) G[r - 2][0] = name + ' TM';
     for (let w = 0; w < WEEKS; w++) {
       const c = 1 + w * 7, dl = w % 7 === 6, later = dl ? 0 : Math.floor(w / 7), [p, n, aim] = (sets === 4 ? lighter : block)[w % 7];
-      const reps = acc ? 10 : Math.max(1, n - later), weight = acc ? max : Math.round(tm * (p + later * .05) / 5) * 5, target = acc ? 15 : Math.max(1, aim - later * 2), when = days[w * 4 + day - 1];
+      const reps = acc ? 10 : Math.max(1, n - later), weight = acc ? max : Math.round(tm * (p + later * .05) / 5) * 5, target = acc ? 15 : Math.max(1, aim - later * 2), when = slots[day - 1][w];
       G[r - 1][c] = String(weight); G[r - 1][c + 1] = String(reps); G[r - 1][c + 2] = dl && !acc ? 'n/a' : String(target); G[r - 1][c + 3] = String(sets);
       if (!acc) G[r - 2][c] = tm.toFixed(2);
       if (!when) continue;
@@ -317,12 +348,13 @@ function demoStart() {
   put(31, 'Deadlift', 275, 5); put(33, 'Incline Press', 145, 4); put(36, 'Leg Curls', 80, 3, 1); put(37, 'Tricep Pushdown', 50, 3, 1);
   put(42, 'OHP', 115, 5); put(44, 'Hack Squat', 180, 4); put(47, 'Face Pulls', 40, 3, 1); put(48, 'Leg Raises', 0, 3, 1);
   grid = G;
-  cardio = [2, 9, 12, 16, 30, 33, 37].map((n, i) => [iso(addDays(from, n)), i % 3 === 2 ? 'Bike' : 'Run', String(24 + i * 2)]);
+  cardio = [2, 5, 9, 12, 16, 23, 26, 30, 33, 37, 40, 44].filter(n => gone(addDays(from, n))).map((n, i) => [iso(addDays(from, n)), i % 3 === 2 ? 'Bike' : 'Run', String(22 + i * 3 % 11 + i), (2 + i % 4 * .4).toFixed(1)]);
 }
 function demoSync() {
   if (!days().length || !log.length) demoStart();
   queue.forEach(o => {
     if (o.type === 'cardio') { cardio.push([o.date, o.kind, String(o.minutes)]); return; }
+    if (o.type !== 'lift') return;
     const c = 1 + (o.week - 1) * 7, R = grid[o.row - 1]; R[c] = String(o.weight); R[c + 4] = String(o.got.last);
   });
   log = addLifts(log, queue); LS.set('log', log);
@@ -330,27 +362,37 @@ function demoSync() {
   loadMoves(); repaint();
 }
 function save(op) {
-  const mine = o => op.type === 'lift' && o.type === 'lift' && o.row === op.row && o.week === op.week && o.tab === op.tab, held = queue.find(mine);
+  const mine = o => LOGGED.has(op.type) ? LOGGED.has(o.type) && o.row === op.row && o.week === op.week && o.tab === op.tab : op.type === 'rests' && o.type === 'rests', held = queue.find(mine);
   if (held && op.fix) op = { ...op, at: held.at, fix: held.fix }; // corrected before it ever reached the sheet
   queue = queue.filter(o => !mine(o));
   queue.push(op); LS.set('queue', queue); sync();
 }
-const syncText = () => conn?.demo ? 'Demo. Nothing is saved to a sheet.' : syncing ? 'Saving to your sheet' : queue.length > refused.length ? `${queue.length} saved on this phone, waiting for signal` : problem === 'offline' ? 'Offline. Your plan is ready to go.' : problem ? '' : 'Up to date with your sheet';
+const syncText = () => conn?.demo ? 'Demo. Nothing is saved to a sheet.' : syncing ? 'Saving to your sheet' : script === 1 && queue.some(o => !sendable(o)) ? `${queue.filter(o => !sendable(o)).length} saved here. Your sheet needs the new script.` : queue.length > refused.length ? `${queue.length} saved on this phone, waiting for signal` : problem === 'offline' ? 'Offline. Your plan is ready to go.' : problem ? '' : 'Up to date with your sheet';
 function paintSync() { const e = document.getElementById('sync'); if (e) e.textContent = syncText(); }
 
 /* ---------- session engine ---------- */
 function start(week, day) {
-  const L = dayLifts(day).map(x => lift(x.row, week)), todo = L.filter(x => !x.done);
-  if (!todo.length) return;
-  S = { v: 2, tab: tab(), week, day, began: Date.now(), order: todo.map(x => x.row), at: 0, step: 0, phase: 'set', wt: {}, norm: {}, reps: {}, results: [], all: todo.length };
-  todo.forEach(x => { S.wt[x.row] = x.weight; S.norm[x.row] = x.norm; S.reps[x.row] = []; });
-  past = []; want = null; unlockAudio(); keep(); view = 'session'; draw();
+  const P = prepFor(week, day), todo = dayLifts(day).map(x => lift(x.row, week)).filter(x => !dealt(x) && !P.off[x.row]).map(x => x.row), order = [...todo, ...Object.keys(P.own).filter(isAdded)], skips = Object.entries(P.off);
+  if (!order.length && !skips.length) return;
+  S = { v: 2, tab: tab(), week, day, began: Date.now(), order, at: 0, step: 0, phase: 'set', wt: {}, norm: {}, reps: {}, results: [], all: order.length, own: P.own, off: P.off };
+  order.forEach(ready);
+  past = []; want = null; setPrep(null); skips.forEach(([row, name]) => save({ type: 'skip', tab: S.tab, week, day, row: +row, name, at: Date.now() }));
+  if (!order.length) return closeSession();
+  unlockAudio(); keep(); view = 'session'; draw();
 }
+/** Sets out the weight and reps for one exercise of this workout. */
+function ready(key) { const o = S.own[key], L = o || lift(key, S.week); S.wt[key] = o ? o.weight || 0 : L.weight; S.norm[key] = o ? o.reps : L.norm; S.reps[key] = []; }
 /** Anything the sheet refused, with a way to let it go. */
 const warning = () => refused.length ? h('div', { class: 'warn', role: 'alert' }, `The sheet did not take ${refused[0].op.name || refused[0].op.kind}. ${refused[0].message}.`, h('button', { class: 'link', tap: () => { const o = refused[0].op; refused = refused.filter(b => b.op !== o); queue = queue.filter(q => q !== o); LS.set('queue', queue); draw(); } }, 'Discard this entry'))
   : problem && problem !== 'offline' ? h('p', { class: 'warn', role: 'alert' }, problem) : null;
 const keep = () => LS.set('session', S);
-const cur = () => lift(S.order[S.at], S.week);
+/** One exercise of this workout: a lift from the plan, or one of your own in its place or on top of it. */
+function item(key) {
+  const o = S.own[key]; if (!o) return lift(key, S.week);
+  const weight = S.wt[key] || null;
+  return { row: key, name: o.name, own: true, instead: o.instead || '', big: !!o.big, kind: 'own', rows: 1, main: false, side: true, tm: false, planned: null, weight, body: !weight, norm: S.norm[key], target: null, aim: null, lo: o.sets, hi: o.sets, got: { own: S.reps[key] || [] }, done: false, easy: false };
+}
+const cur = () => item(S.order[S.at]);
 function warmups(L) {
   const w = S.wt[L.row]; if (!CORE.test(L.name) || !L.tm || L.easy || typeof w !== 'number') return [];
   const r = x => Math.max(45, Math.round(x / 5) * 5);
@@ -362,7 +404,7 @@ function warmups(L) {
  * warm, work (a set number of reps), out (last set, as many as you can), open (keep doing sets until the RIR cutoff), fail (every set to failure)
  */
 function stepOf(i, step) {
-  const L = lift(S.order[i], S.week), warm = warmups(L), n = step - warm.length;
+  const L = item(S.order[i]), warm = warmups(L), n = step - warm.length;
   if (n < 0) return { L, kind: 'warm', n: step + 1, of: warm.length, weight: warm[step][0], reps: warm[step][1] };
   const open = L.kind === 'sets' && L.aim != null, of = open ? Math.max(L.hi, n + 1) : L.lo, last = !open && n >= of - 1;
   const kind = open ? 'open' : L.kind === 'total' ? 'fail' : L.kind === 'last' && last && L.target != null ? 'out' : 'work';
@@ -370,8 +412,8 @@ function stepOf(i, step) {
 }
 const now = () => stepOf(S.at, S.step);
 function remember() { past.push(JSON.stringify(S)); if (past.length > 40) past.shift(); }
-function back() { if (past.length) { S = JSON.parse(past.pop()); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
-function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name) ? rests.main : p.L.main ? rests.aux : rests.acc; }
+function back() { if (past.length) { const off = S.off; S = JSON.parse(past.pop()); for (const k in off) if (!S.off[k]) unskip(+k, off[k], S); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
+function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name) ? rests.main : p.L.main || p.L.big ? rests.aux : rests.acc; }
 function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; }
 function doneSet(reps, stop) {
   remember(); unlockAudio();
@@ -398,7 +440,8 @@ function finishLift(p, left) {
   L.got = outcome(L, sets, left);
   const v = verdict(L);
   S.results = S.results.filter(r => r.row !== row); S.results.push({ row, name: L.name, say: tally(L), t: v.t, ok: v.ok });
-  save({ type: 'lift', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, weight: L.weight, norm: L.norm, goal: sets.length, got: L.got, reps: sets.at(-1), sets, at: Date.now() });
+  if (L.own) save({ type: 'own', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, instead: L.instead, weight: L.weight, sets, at: Date.now() });
+  else save({ type: 'lift', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, weight: L.weight, norm: L.norm, goal: sets.length, got: L.got, reps: sets.at(-1), sets, at: Date.now() });
   if (v.hit) sparks(L.main ? 90 : 40);
   S.at++; S.step = 0;
   if (S.at >= S.order.length) return finish();
@@ -569,6 +612,122 @@ function showMove(name) {
 const loaded = new Set();
 function loadMoves() { if (days().length) plan().days.forEach(d => d.lifts.forEach(x => { const m = moveOf(x.name); if (m && !loaded.has(m)) { loaded.add(m); new Image().src = `moves/${m}.webp`; } })); }
 
+/* ---------- skipping, swapping and adding exercises ---------- */
+/* These never touch the plan. They are lines of their own in the Sets tab: a skipped lift says Skipped, another exercise says
+   which lift it was instead of, and an extra one has a number of its own. Changes made before a workout starts wait in prep. */
+const isAdded = key => /^d/.test(key);
+const prepFor = (w, d) => prep && prep.tab === tab() && prep.week === w && prep.day === d ? prep : { tab: tab(), week: w, day: d, off: {}, own: {} };
+function setPrep(P) { prep = P && (Object.keys(P.off).length || Object.keys(P.own).length) ? P : null; LS.set('prep', prep); }
+const unskip = (row, name, { tab, week, day }) => save({ type: 'drop', tab, week, day, row, name });
+/** A free number for an extra exercise on this day. */
+function newKey(w, d, own) { let n = 1; while (own[`d${d}-${n}`] || logNow().some(r => r[0] === logId(tab(), w, `d${d}-${n}`))) n++; return `d${d}-${n}`; }
+/** Everything there is to do on one day, as it stands: [{ key, name, say, was, state, L }]. state is done, off or empty. */
+function agenda(w, d, { own = {}, off = {} } = {}) {
+  const amount = o => o.weight ? `${o.weight} ${each(o.name)}` : 'Body weight', did = r => ({ name: r[4], say: r[6] === SKIPPED ? SKIPPED : setsText(r[5], repsOf(r)), state: r[6] === SKIPPED ? 'off' : 'done', r });
+  const list = dayLifts(d).map(x => {
+    const L = lift(x.row, w), base = { key: x.row, L, was: '' };
+    if (L.done) return { ...base, name: L.name, say: tally(L), state: 'done' };
+    if (L.off) return { ...base, ...did(L.off), was: L.off[7] };
+    if (off[x.row]) return { ...base, name: L.name, say: SKIPPED, state: 'off' };
+    if (own[x.row]) return { ...base, name: own[x.row].name, say: amount(own[x.row]), was: L.name, state: '' };
+    return { ...base, name: L.name, say: weightText(L), state: '' };
+  });
+  const extra = logNow().filter(r => r[0].startsWith(`${tab()} ${w}-d${d}-`)).map(r => ({ key: r[0].split('-').slice(1).join('-'), was: '', ...did(r) })), have = new Set(extra.map(x => x.key));
+  return [...list, ...extra, ...Object.keys(own).filter(k => isAdded(k) && !have.has(k)).map(k => ({ key: k, name: own[k].name, say: amount(own[k]), was: '', state: '' }))];
+}
+const called = x => x.was ? [x.name, h('small', {}, `Instead of ${x.was}`)] : x.name;
+
+/** Every exercise with a picture, by body part. */
+const PARTS = [['Legs', /squat|lunge|step-up|leg-press$|leg-ext|leg-curl|nordic|deadlift|good-morning|hip-|glute|pull-through|calf|kettlebell|rack-pull/], ['Back', /^(?!upright).*row$|pull-?up|chin-up|pulldown|back-ext|hyperext|shrug|farmer/], ['Shoulders', /delt|lateral|front-raise|face-pull|shoulder|upright|overhead-press|push-press|arnold|landmine|(seated|standing)-dumbbell-press|reverse-pec/], ['Chest', /bench-press|chest|fly|pec-deck|push-up|(incline|decline)-dumbbell-press|dip$/], ['Arms', /curl|tricep|skull|wrist/], ['Core', /./]];
+const partOf = m => PARTS.find(p => p[1].test(m))[0];
+/** Needs a gym machine or a cable station. The rest works with a bar, dumbbells or nothing at all. */
+const GYM = /machine|cable|smith|leg-press|hack|belt-squat|pulldown|leg-curl|leg-ext|pec-deck|t-bar|seated-row|rope|tricep-pushdown|captains|assisted|hyperext|back-ext|face-pull|pallof|woodchop|seated-calf|donkey/;
+const pretty = m => { const t = m.replace(/-/g, ' ').replace(/\b(pull|push|chin|sit|step) up\b/, '$1-up').replace(/\bt bar\b/, 'T-bar').replace(/\bez bar\b/, 'EZ-bar'); return t[0].toUpperCase() + t.slice(1); };
+/** Exercises that work the same way, so a swap can offer the closest ones first. */
+const KIN = [/squat|lunge|step-?up|leg press$|leg ext/i, /deadlift|good ?morning|hip thrust|glute|leg curl|nordic|pull through|swing|rack pull|rdl/i, /calf|calves/i, /bench|chest press|push-?up|(incline|decline).*press|\bdips?$/i, /fly|flies|pec deck/i, /row/i, /pull-?up|chin-?up|pull-?down/i, /lateral|delt|face pull/i, /press|ohp/i, /curl/i, /tricep|skull|push-?down/i];
+const kin = name => { const i = KIN.findIndex(k => k.test(name)); return i < 0 ? KIN.length : i; };
+const CATALOG = [...[...new Set(MOVES.map(m => m[1]))].map(m => ({ name: pretty(m), part: partOf(m), gym: GYM.test(m) })),
+  ...['Dumbbell lunge', 'Dumbbell reverse lunge', 'Dumbbell split squat', 'Dumbbell step-up', 'Dumbbell squat', 'Body weight squat'].map(name => ({ name, part: 'Legs', gym: false }))].sort((a, b) => kin(a.name) - kin(b.name));
+/** The last time you did an exercise, whatever it was for: its log line, or undefined. */
+const lastDone = name => logNow().filter(r => r[6] !== SKIPPED && plainName(r[4]) === plainName(name)).sort((a, b) => b[1] - a[1])[0];
+/** Choose an exercise from the list, or type any other. was: the lift it replaces, if there is one. */
+function choose(was, cb) {
+  const find = h('input', { id: 'find', type: 'search', placeholder: 'Search, or type your own', autocomplete: 'off', 'aria-label': 'Search exercises' }), list = h('div', { class: 'picks' }), first = was && moveOf(was) ? partOf(moveOf(was)) : '';
+  const parts = [first, ...PARTS.map(p => p[0]).filter(n => n !== first)].filter(Boolean), done = new Map();
+  logNow().filter(r => (r[7] || isExtra(r[0])) && r[6] !== SKIPPED).sort((a, b) => (b[7] === was) - (a[7] === was) || b[1] - a[1]).forEach(r => { if (!done.has(plainName(r[4]))) done.set(plainName(r[4]), { name: r[4] }); });
+  const row = x => { const r = lastDone(x.name); return h('button', { class: 'opt', tap: () => cb(x.name) }, h('span', {}, x.name), r ? h('span', {}, r[5] === 'BW' ? 'Body weight' : `${r[5]} ${each(x.name)}`) : null); };
+  const paint = () => {
+    const q = plainName(find.value), hit = x => plainName(x.name) !== plainName(was) && q.split(' ').every(t => plainName(x.name).includes(t)), used = [...done.values()].filter(hit).slice(0, 6), names = new Set(used.map(x => plainName(x.name))), out = [];
+    const own = find.value.trim().replace(/\s+/g, ' ').slice(0, 40);
+    if (used.length) out.push(h('h3', {}, 'You did these before'), ...used.map(row));
+    parts.forEach(p => { const L = CATALOG.filter(x => x.part === p && !(form.home && x.gym) && hit(x) && !names.has(plainName(x.name))).sort((a, b) => (kin(b.name) === kin(was)) - (kin(a.name) === kin(was))); if (L.length) out.push(h('h3', {}, p), ...L.map(row)); });
+    if (own && ![...CATALOG, ...done.values()].some(x => plainName(x.name) === q)) out[out.length ? 'push' : 'unshift'](h('button', { class: 'opt', tap: () => cb(own[0].toUpperCase() + own.slice(1)) }, h('span', {}, `Use \u201c${own}\u201d`)));
+    list.replaceChildren(...out); list.scrollTop = 0;
+  };
+  const seg = ['All exercises', 'No machines'].map((t, i) => h('button', { 'aria-pressed': String(!!form.home === !!i), tap: () => { form.home = !!i; LS.set('form', form); seg.forEach((b, k) => b.setAttribute('aria-pressed', String(k === i))); paint(); } }, t));
+  find.addEventListener('input', paint); paint();
+  openSheet(was ? `Instead of ${was}` : 'Add an exercise', find, h('div', { class: 'seg', style: 'margin:10px 0 4px' }, seg), list, h('button', { class: 'link', tap: shut }, 'Cancel'));
+  sheetEl.firstChild.classList.add('tall');
+}
+/** Sets, reps and weight on one sheet. Filled in from the last time you did it. */
+function amounts(name, start, cta, cb, ...more) {
+  const v = { ...start }, row = (k, label, by, min, max) => {
+    const n = h('input', { id: 'a' + k, inputMode: 'decimal', autocomplete: 'off', value: v[k], 'aria-label': label }), set = x => { v[k] = Math.min(max, Math.max(min, k === 'weight' ? x : Math.round(x))); }, step = d => () => { set((num(n.value) ?? 0) + d); n.value = v[k]; };
+    n.addEventListener('focus', () => n.select()); n.addEventListener('input', () => { if (num(n.value) != null) set(num(n.value)); }); n.addEventListener('change', () => { n.value = v[k]; });
+    return h('div', { class: 'amt' }, h('label', { for: 'a' + k }, label, k === 'weight' ? h('small', {}, '0 for body weight') : null), h('button', { 'aria-label': `${label}, less`, tap: step(-by) }, '\u2212'), n, h('button', { 'aria-label': `${label}, more`, tap: step(by) }, '+'));
+  };
+  openSheet(name, start.done ? null : figure(name, 'some'), row('sets', 'Sets', 1, 1, 20), row('reps', 'Reps', 1, 1, 200), row('weight', `Weight, ${each(name)}`, 5, 0, 2000), h('button', { class: 'big', tap: () => { shut(); cb(v); } }, cta), ...more);
+}
+/** Picks an exercise and how much of it, then hands over { name, sets, reps, weight, instead, big }. */
+function another(was, sets, cta, cb, big) {
+  choose(was, name => {
+    const r = lastDone(name), reps = r ? repsOf(r) : [];
+    amounts(name, { sets: r?.[7] || r && isExtra(r[0]) ? reps.length : sets, reps: reps[0] || 10, weight: r && r[5] !== 'BW' ? num(r[5]) ?? 0 : 0 }, cta, v => cb({ name, ...v, instead: was || '', big: !!big }), h('button', { class: 'link', tap: () => another(was, sets, cta, cb, big) }, 'Pick another'));
+  });
+}
+/** What you can do with one lift before the workout starts. */
+function liftSheet(x, w, d) {
+  const P = prepFor(w, d), change = f => () => { shut(); f(P); setPrep(P); draw(); }, was = x.L?.name || '', opts = [], opt = (t, f) => opts.push(h('button', { class: 'opt', tap: f }, t));
+  const swap = () => another(was, x.L.lo, 'Swap it in', o => { delete P.off[x.key]; P.own[x.key] = o; setPrep(P); draw(); }, x.L.main);
+  if (x.r) { // already in the sheet
+    if (x.state === 'off') opt(`Do ${was} after all`, () => { shut(); unskip(x.key, was, P); draw(); });
+    else return fixOther(x, w, d, draw);
+  } else if (isAdded(x.key)) opt('Remove it', change(() => { delete P.own[x.key]; }));
+  else if (!x.state || P.off[x.key]) {
+    if (P.off[x.key] || P.own[x.key]) opt(`Do ${was} after all`, change(() => { delete P.off[x.key]; delete P.own[x.key]; }));
+    opt('Do another exercise instead', swap);
+    if (!P.off[x.key]) opt('Skip it this time', change(() => { delete P.own[x.key]; P.off[x.key] = was; }));
+  }
+  if (!opts.length) return showMove(x.name);
+  openSheet(x.name, figure(x.name, 'some'), ...opts, moveOf(x.name) ? h('p', { class: 'mute by' }, 'Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.') : null, h('button', { class: 'big', tap: shut }, 'Got it'));
+}
+function addTo(w, d) { another('', 3, 'Add it', o => { const P = prepFor(w, d); P.own[newKey(w, d, P.own)] = o; setPrep(P); draw(); }); }
+/** The same choices during a workout. */
+function swapNow() { const L = cur(), was = L.own ? L.instead : L.name; another(was, L.lo, 'Swap it in', o => { remember(); S.own = { ...S.own, [L.row]: o }; ready(L.row); S.step = 0; S.phase = 'set'; keep(); draw(); }, L.main || L.big); }
+function planNow() { remember(); const key = cur().row; S.own = { ...S.own }; delete S.own[key]; ready(key); S.step = 0; S.phase = 'set'; keep(); draw(); }
+function addNow() {
+  another('', 3, 'Add it', o => {
+    remember(); const key = newKey(S.week, S.day, S.own); S.own = { ...S.own, [key]: o }; S.order.push(key); S.all++; ready(key);
+    if (S.phase === 'end') { S.phase = 'set'; S.step = 0; S.at = S.order.length - 1; view = 'session'; }
+    keep(); draw();
+  });
+}
+function skipNow() {
+  remember(); const L = cur(), name = L.own ? L.instead : L.name;
+  S.order.splice(S.at, 1); S.step = 0; S.phase = 'set';
+  if (name) { S.off = { ...S.off, [L.row]: name }; save({ type: 'skip', tab: S.tab, week: S.week, day: S.day, row: L.row, name, at: Date.now() }); }
+  else if (logNow().some(r => r[0] === logId(S.tab, S.week, L.row))) unskip(L.row, L.name, S); // done once, then undone
+  if (S.at >= S.order.length) return S.results.length ? finish() : closeSession();
+  keep(); draw();
+}
+/** Corrects something that is not in the plan, after the fact. */
+function fixOther(x, w, d, then) {
+  const r = x.r, old = repsOf(r), was = x.was, base = { tab: tab(), week: w, day: d, row: x.key };
+  amounts(r[4], { sets: old.length, reps: old[0] ?? 10, weight: r[5] === 'BW' ? 0 : num(r[5]) ?? 0, done: true }, 'Save', v => {
+    save({ ...base, type: 'own', name: r[4], instead: was, body: !v.weight, weight: v.weight, sets: v.sets === old.length && v.reps === old[0] ? old : Array(v.sets).fill(v.reps), at: r[1], fix: true }); then();
+  }, h('button', { class: 'link', tap: () => { shut(); unskip(x.key, r[4], base); then(); } }, was ? `Take it out. ${was} is still to do` : 'Take it out'));
+}
+
 /* ---------- pieces ---------- */
 function platesFor(w) { const out = []; let s = (w - 45) / 2; for (const p of PLATES) while (s >= p[0] - 1e-6) { out.push(p); s -= p[0]; } return out; }
 function plateText(w) {
@@ -655,23 +814,24 @@ function home() {
   const foot = h('div', { class: 'foot nav' }, h('button', { class: 'link', tap: () => { month = 0; view = 'progress'; draw(); } }, 'Progress'), h('button', { class: 'link', tap: () => { view = 'cardio'; draw(); } }, 'Cardio'), h('button', { class: 'link', tap: pick }, 'All days'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
   const warn = warning();
   if (!n) return h('div', { class: 'scr split home' }, h('div', { class: 'fill lead' }, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, `All ${W} weeks are logged. For another round, make a fresh copy of the spreadsheet and connect it in Settings.`)), warn, foot);
-  const [w, d] = n, L = dayLifts(d).map(x => lift(x.row, w));
+  const [w, d] = n, L = agenda(w, d, live ? S : prepFor(w, d));
   return h('div', { class: 'scr home split' },
     h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' },
       h('div', { class: 'lead' }, hive(w), h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${W}${deload(w) ? ', deload' : ''}`),
         h('h1', { class: 'wear' }, `Day ${d}`), up && h('button', { class: 'when', id: 'when', tap: whichDay }, h('span', {}, whenText(up)), h('u', {}, 'Change'))),
-      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: x.done ? 'k' : '' }, moveOf(x.name) ? h('button', { class: 'see', 'aria-label': `${x.name}, how to`, tap: () => showMove(x.name) }, x.name) : h('span', {}, x.name), h('span', {}, x.done ? tally(x) : weightText(x)))))),
+      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : '' }, live && !moveOf(x.name) ? h('span', {}, called(x)) : h('button', { class: 'see', 'aria-label': live ? `${x.name}, how to` : `${x.name}, how to, swap or skip`, tap: () => live ? showMove(x.name) : liftSheet(x, w, d) }, called(x)), h('span', {}, x.say))),
+        live ? null : h('li', { class: 'more' }, h('button', { class: 'see', tap: () => addTo(w, d) }, 'Add an exercise')))),
     warn,
-    h('button', { class: 'big', tap: () => { if (live) { unlockAudio(); view = 'session'; draw(); } else start(w, d); } }, live ? 'Resume workout' : L.some(x => x.done) ? 'Continue workout' : 'Start workout'),
+    h('button', { class: 'big', tap: () => { if (live) { unlockAudio(); view = 'session'; draw(); } else start(w, d); } }, live ? 'Resume workout' : L.some(x => x.state === 'done') ? 'Continue workout' : 'Start workout'),
     foot, h('button', { class: 'sync', id: 'sync', tap: sync, 'aria-live': 'polite' }, syncText()));
 }
 function session() { return S.phase === 'rest' ? restView() : S.phase === 'count' || S.phase === 'left' ? countView() : setView(); }
 /** Today's lifts beside the current one. Only shown where there is room for two columns. */
 function lineup() {
-  return h('div', { class: 'aside beside' }, S.phase === 'rest' ? null : figure(cur().name, 'top3'), h('h2', {}, `Week ${S.week}, day ${S.day}`), h('ul', { class: 'lifts' }, dayLifts(S.day).map(x => {
-    const L = lift(x.row, S.week), did = S.results.find(r => r.row === x.row), i = S.order.indexOf(x.row), here = i === S.at;
-    const say = did ? did.say : L.done ? tally(L) : i < 0 ? 'Skipped' : `${weightText({ ...L, weight: S.wt[x.row] })}, ${goalText(L)} sets`;
-    return h('li', { class: did || L.done ? 'k' : here ? 'here' : '', 'aria-current': here ? 'step' : null }, h('span', {}, x.name), h('span', {}, say));
+  return h('div', { class: 'aside beside' }, S.phase === 'rest' ? null : figure(cur().name, 'top3'), h('h2', {}, `Week ${S.week}, day ${S.day}`), h('ul', { class: 'lifts' }, agenda(S.week, S.day, S).map(x => {
+    const i = S.order.findIndex(k => k == x.key), here = i === S.at && !x.state, L = i < 0 ? null : item(S.order[i]);
+    const say = x.state || !L ? x.state ? x.say : SKIPPED : `${weightText({ ...L, weight: S.wt[x.key] })}, ${goalText(L)} sets`;
+    return h('li', { class: x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : here ? 'here' : '', 'aria-current': here ? 'step' : null }, h('span', {}, called(x)), h('span', {}, say));
   })));
 }
 /** Puts a weight or a number of reps on the current set. A set by set lift fills the sets after it that are still empty. */
@@ -687,14 +847,14 @@ function setView() {
     : free ? h('button', { class: 'tap', 'aria-label': `${reps} reps. Tap to change`, tap: () => adjust('Reps you got', reps, 1, v => { reps = v; big.replaceChildren(fit(v, 3)); go.textContent = said(); }, 200) }, big, h('span', {}, reps === 1 ? 'rep' : 'reps'))
     : h('div', {}, big, h('span', {}, out ? 'to beat' : p.kind === 'fail' ? 'reps to go' : reps === 1 ? 'rep' : 'reps'));
   const wBox = p.kind === 'warm' ? h('div', {}, h('b', { class: 'n wear' }, String(p.weight)), h('span', {}, 'lb'))
-    : L.body ? h('div', {}, h('b', { class: 'n wear' }, 'BW'), h('span', {}, 'body weight'))
+    : L.body ? h(L.own ? 'button' : 'div', L.own ? { class: 'tap', 'aria-label': 'Body weight. Tap to add weight', tap: askW } : {}, h('b', { class: 'n wear' }, 'BW'), h('span', {}, 'body weight'))
     : h('button', { class: 'tap', 'aria-label': needW ? 'Weight. Tap to enter' : `${p.weight} pounds. Tap to change`, tap: askW }, h('b', { class: 'n wear' }, fit(p.weight ?? '?', 3)), h('span', {}, each(L.name)));
   const go = h('button', { class: 'big', tap: () => needW ? askW() : needR ? askR() : doneSet(reps) }, needW ? 'Enter weight' : needR ? 'Enter reps' : out || p.kind === 'fail' ? 'Set done' : p.kind === 'warm' ? 'Done' : said());
   // Sets until you are close enough to failure: you decide after each one whether it was the last.
   const open = p.kind === 'open' && !needW && !needR;
   const stop = p.kind === 'open' ? (L.aim ? `Stop with ${L.aim} or fewer reps left` : 'Stop with no reps left') : p.kind === 'fail' ? 'As many as you can' : p.last && L.kind === 'rir' && L.aim != null ? `Aim to have ${some(L.aim, 'rep')} left` : null;
   return h('div', { class: 'scr split sess' + (out ? ' out tip' : stop ? ' tip' : '') }, topBar(),
-    h('div', { class: 'fill set lead' }, h('h1', { class: 'wear' + (L.name.length > 16 ? ' long' : '') }, L.name), h('p', { class: 'which' }, setName(p)),
+    h('div', { class: 'fill set lead' }, h('h1', { class: 'wear' + (L.name.length > 16 ? ' long' : '') + (L.name.length > 30 ? ' longer' : '') }, L.name), h('p', { class: 'which' }, setName(p)),
       h('div', { class: 'pair' }, wBox, repBox), (typeof p.weight === 'number' ? barbell(L.name, p.weight) : null) || figure(L.name, 'mid'), dots,
       stop && h('p', { class: 'which stop' }, stop),
       prev?.done ? h('p', { class: 'which ago' }, `Last week: ${tally(prev)}`) : null),
@@ -739,14 +899,14 @@ function done() {
   const min = Math.max(1, Math.round(((S.ended || Date.now()) - S.began) / 60000)), n = due(addDays(new Date(), 1));
   return h('div', { class: 'scr home split' }, h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: 'margin-top:24px' }, `Day ${S.day} done`), h('p', { class: 'mute', style: 'font-weight:600;margin-top:6px' }, `${min} min, ${S.results.length} ${S.results.length === 1 ? 'lift' : 'lifts'}`),
       n && h('p', { class: 'mute' }, n.why === 'missed' ? `Still to do this week: week ${n.w}, day ${n.d}` : `Next: week ${n.w}, day ${n.d}${n.date ? ', ' + dayName(n.date) : ''}`)),
-    h('ul', { class: 'lifts aside' }, S.results.map(r => h('li', { style: 'display:block' }, h('div', { style: 'display:flex;justify-content:space-between' }, h('span', {}, r.name), h('span', {}, r.say)), h('p', { class: 'mute', style: 'font-weight:500;font-size:16px' }, r.t))))),
+    h('ul', { class: 'lifts aside' }, S.results.map(r => h('li', { style: 'display:block' }, h('div', { style: 'display:flex;justify-content:space-between' }, h('span', {}, r.name), h('span', {}, r.say)), h('p', { class: 'mute', style: 'font-weight:500;font-size:16px' }, r.t))), h('li', { class: 'more' }, h('button', { class: 'see', tap: addNow }, 'Add an exercise')))),
     warning(),
     h('button', { class: 'big', tap: closeSession }, 'Finish'), h('button', { class: 'sync', id: 'sync', tap: sync, 'aria-live': 'polite' }, syncText()));
 }
 
 /* ---------- sheets that slide over a screen ---------- */
 function openSheet(title, ...kids) {
-  sheetEl.replaceChildren(h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h2', {}, title), ...kids)); sheetEl.hidden = false;
+  sheetEl.replaceChildren(h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h2', { class: title.length > 24 ? 'long' : null }, title), ...kids)); sheetEl.hidden = false;
   sheetEl.onclick = e => { if (e.target === sheetEl) shut(); };
 }
 const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
@@ -761,10 +921,13 @@ function adjust(title, val, by, cb, most = 1000) {
   if (val == null) n.focus();
 }
 function menu() {
-  const later = S.order.slice(S.at + 1).map(r => lift(r, S.week)), fresh = S.step === 0 && !S.reps[S.order[S.at]].length, opts = [];
+  const L = cur(), later = S.order.slice(S.at + 1).map(item), fresh = S.step === 0 && !S.reps[S.order[S.at]].length, opts = [];
   const go = f => () => { shut(); f(); };
   if (fresh) later.forEach(x => opts.push(h('button', { class: 'opt', tap: go(() => { remember(); const i = S.order.indexOf(x.row); S.order.splice(i, 1); S.order.splice(S.at, 0, x.row); S.phase = 'set'; keep(); draw(); }) }, h('span', {}, `Do ${x.name} now`), h('span', {}, weightText({ ...x, weight: S.wt[x.row] })))));
-  opts.push(h('button', { class: 'opt', tap: go(() => { remember(); S.order.splice(S.at, 1); S.step = 0; S.phase = 'set'; if (S.at >= S.order.length) return finish(); keep(); draw(); }) }, `Skip ${cur().name}`));
+  if (!S.reps[L.row].length) opts.push(h('button', { class: 'opt', tap: go(swapNow) }, `Swap ${L.name}`));
+  if (!S.reps[L.row].length && L.instead) opts.push(h('button', { class: 'opt', tap: go(planNow) }, `Do ${L.instead} after all`));
+  if (L.own && S.reps[L.row].length && S.phase !== 'count') opts.push(h('button', { class: 'opt', tap: go(() => { remember(); finishLift(now()); }) }, `Save ${some(S.reps[L.row].length, 'set')} and move on`));
+  opts.push(h('button', { class: 'opt', tap: go(skipNow) }, `Skip ${L.name}`), h('button', { class: 'opt', tap: go(addNow) }, 'Add an exercise'));
   opts.push(h('button', { class: 'opt', tap: go(() => { view = 'home'; keep(); release(); draw(); }) }, 'Pause and go home'));
   opts.push(h('button', { class: 'opt', tap: go(() => S.results.length ? finish() : closeSession()) }, S.results.length ? 'End workout here' : 'Cancel workout'));
   openSheet('Workout', ...opts);
@@ -784,12 +947,16 @@ function pick() {
   openSheet('Pick a day', ...rows); document.getElementById('w' + n[0])?.scrollIntoView({ block: 'center' });
 }
 function review(w, d) {
-  openSheet(`Week ${w}, day ${d}`, ...dayLifts(d).map(x => { const L = lift(x.row, w); return h('button', { class: 'opt', tap: () => fix(L, w, d) }, h('span', {}, L.name), h('span', {}, L.done ? tally(L) : 'Not logged')); }), h('p', { class: 'mute', style: 'margin-top:12px' }, 'Tap a lift to fix it.'));
+  const again = () => review(w, d), when = Math.max(0, ...logNow().filter(r => r[0].startsWith(tab() + ' ') && r[2] === w && r[3] === d).map(r => r[1])) || Date.now(), base = { tab: tab(), week: w, day: d };
+  const own = (key, o, fix) => { save({ ...base, type: 'own', row: key, name: o.name, instead: o.instead, body: !o.weight, weight: o.weight, sets: Array(o.sets).fill(o.reps), at: when, fix }); again(); };
+  const skipped = x => openSheet(x.L.name, h('button', { class: 'opt', tap: () => fix(x.L, w, d) }, 'I did it'), h('button', { class: 'opt', tap: () => another(x.L.name, x.L.lo, 'Save', o => own(x.key, o, true)) }, 'I did something else instead'), h('button', { class: 'opt', tap: () => { shut(); unskip(x.key, x.L.name, base); again(); } }, 'It is still to do'), h('button', { class: 'link', tap: again }, 'Back'));
+  openSheet(`Week ${w}, day ${d}`, ...agenda(w, d).map(x => h('button', { class: 'opt', tap: () => x.state === 'off' ? skipped(x) : x.r ? fixOther(x, w, d, again) : fix(x.L, w, d) }, h('span', {}, called(x)), h('span', {}, x.state ? x.say : 'Not logged'))),
+    h('button', { class: 'opt', tap: () => another('', 3, 'Save', o => own(newKey(w, d, {}), o)) }, 'Add an exercise'), h('p', { class: 'mute', style: 'margin-top:12px' }, 'Tap a lift to fix it.'));
 }
 /** Changes what was logged for one lift, asking for exactly what this program writes down. */
 function fix(L, w, d) {
-  const old = logNow().find(r => r[0] === logId(tab(), w, L.row))?.[6].split(',').map(Number).filter(Number.isFinite) || [], g = L.got, again = () => review(w, d);
-  const send = (got, sets) => { save({ type: 'lift', tab: tab(), body: L.body, week: w, day: d, row: L.row, name: L.name, weight: L.weight, norm: L.norm, goal: L.lo, got, reps: sets.at(-1) ?? 0, sets, at: Date.now(), fix: L.done }); again(); };
+  const line = logNow().find(r => r[0] === logId(tab(), w, L.row)), old = line && !L.off ? repsOf(line) : [], g = L.got, again = () => review(w, d);
+  const send = (got, sets) => { save({ type: 'lift', tab: tab(), body: L.body, week: w, day: d, row: L.row, name: L.name, weight: L.weight, norm: L.norm, goal: L.lo, got, reps: sets.at(-1) ?? 0, sets, at: Date.now(), fix: dealt(L) }); again(); };
   const done = n => Array.from({ length: n }, (_, i) => old[i] ?? nth(L.norm, i) ?? 0);
   if (L.kind === 'last') return adjust(`${L.name}, last set`, g.last ?? L.target ?? L.norm, 1, v => send({ last: v }, [...old.slice(0, -1), v]), 100);
   if (L.kind === 'sets' || L.kind === 'good') return adjust(`${L.name}, sets done`, g[L.kind] ?? L.lo, 1, v => send({ [L.kind]: v }, done(v)), 40);
@@ -831,6 +998,7 @@ function ledger() {
   logNow().filter(r => r[1] > 0).sort((a, b) => a[1] - b[1]).forEach(r => { const k = [r[0].replace(/ \S+$/, ''), r[2], r[3]].join(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
   // A workout belongs to the day it began, even when it runs past midnight.
   groups.forEach(rows => {
+    if (rows.every(r => r[6] === SKIPPED)) return;
     const d = new Date(rows[0][1]), wk = iso(monday(d));
     at(iso(d)).workouts.push({ week: rows[0][2], day: rows[0][3], rows }); perWeek.set(wk, (perWeek.get(wk) || 0) + 1);
   });
@@ -840,7 +1008,9 @@ function ledger() {
   const last = dates.length && !nextUp() ? monday(new Date(dates.at(-1) + 'T12:00')) : now; // nothing is missed once the program is over
   let streak = 0;
   if (first) for (let m = monday(new Date(first + 'T12:00')); m <= last; m = addDays(m, 7)) {
-    const due = TRAIN.map(n => iso(addDays(m, n))).filter(k => k >= first), did = perWeek.get(iso(m)) || 0, open = due.filter(k => !lifted(k) && !served(done.get(TRAIN.indexOf((new Date(k + 'T12:00').getDay() + 6) % 7) + 1), new Date(k + 'T00:00'))), short = Math.min(open.length, Math.max(0, due.length - did));
+    const due = TRAIN.map(n => iso(addDays(m, n))).filter(k => k >= first), did = perWeek.get(iso(m)) || 0, made = k => served(done.get(TRAIN.indexOf((new Date(k + 'T12:00').getDay() + 6) % 7) + 1), new Date(k + 'T00:00')), left = due.filter(k => !made(k)).length;
+    // One workout can take another's place that week, so the cross goes on a day without any workout.
+    const short = Math.min(left, Math.max(0, due.length - did)), open = due.filter(k => !lifted(k)).sort((a, b) => made(b) - made(a) || (a < b ? -1 : 1));
     if (+m === +now) { if (did >= full) streak++; continue; }
     // Training on another day that week, or just before it, makes up for a planned one.
     if (short) open.slice(-short).forEach(k => missed.add(k));
@@ -867,8 +1037,74 @@ function calendar(D) {
 }
 function dayDetail(d, on) {
   openSheet(d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }),
-    ...on.workouts.flatMap(w => [h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w.week}, day ${w.day}`), h('ul', { class: 'lifts' }, w.rows.map(r => h('li', {}, h('span', {}, r[4]), h('span', {}, `${r[5]} \u00d7 ${r[6]}`.replace(/^ \u00d7 /, '')))))]),
+    ...on.workouts.flatMap(w => [h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w.week}, day ${w.day}`), h('ul', { class: 'lifts' }, w.rows.map(r => h('li', { class: r[6] === SKIPPED ? 'no' : '' }, h('span', {}, called({ name: r[4], was: r[7] })), h('span', {}, `${r[5]} \u00d7 ${r[6]}`.replace(/^ \u00d7 /, '')))))]),
     on.cardio.length ? h('ul', { class: 'lifts' }, on.cardio.map(c => h('li', {}, h('span', {}, c.kind), h('span', {}, `${c.minutes} min${c.miles ? `, ${c.miles} mi` : ''}`)))) : '');
+}
+
+/* ---------- progress: are you on track? ---------- */
+const MARKS = { up: '\u25b2', ok: '\u25cf', down: '\u25bc', hold: '\u2013', new: '\u25cb' };
+/** One main lift: its training max (or weight) so far, and how its last three hard weeks went against their targets. */
+function standing(x) {
+  const t = story(x.row), logged = t.weeks.filter(w => w.L.done), line = (x.tm ? t.weeks.slice(0, t.last + 1) : logged).map(w => [w.w, x.tm ? w.max : w.value]).filter(p => p[1] != null), now = line.at(-1)?.[1], gain = line.length ? (now - line[0][1]) / line[0][1] * 100 || 0 : 0;
+  const latest = t.weeks.filter(w => dealt(w.L)).slice(-2), recent = t.weeks.filter(w => w.over != null).slice(-3).map(w => w.over), sum = recent.reduce((a, b) => a + b, 0), aims = recent.length > 0;
+  const state = latest.length && latest.every(w => w.L.off) ? 'hold' : logged.length < 2 ? 'new' : aims ? (sum <= -2 || recent.filter(n => n < 0).length > 1 ? 'down' : sum >= recent.length ? 'up' : 'ok') : gain > 0 ? 'up' : gain < 0 ? 'down' : 'ok';
+  const words = { up: aims ? 'Beating targets' : 'Going up', ok: aims ? 'On target' : 'Steady', down: aims ? 'Missing targets' : 'Going down', hold: 'On hold', new: logged.length ? 'Just started' : 'Not logged yet' };
+  return { x, line, now, gain, state, say: words[state], body: t.body };
+}
+/** Workouts against the calendar: how many are done, how many were due before today, and when the program ends. */
+function schedule(D) {
+  const per = days().length, W = plan().weeks, total = W * per, now = today(), day0 = new Date(now + 'T00:00'), times = [...trained().values()].flat(), done = days().reduce((n, d) => n + Array.from({ length: W }, (_, i) => complete(i + 1, d)).filter(Boolean).length, 0);
+  const next = turns(), end = next.length ? new Date(Math.max(...next.map(x => +addDays(x.date && iso(x.date) >= now ? x.date : day0, (W - x.w) * 7)))) : null, out = { per, total, done, end, behind: 0, slipping: false, late: null };
+  if (!D.first) return out;
+  const first = new Date(D.first + 'T00:00'), slot = addDays(monday(first), train()[D.days.get(D.first).workouts[0].day - 1]), start = slot < first ? slot : first, recent = addDays(day0, -28);
+  let due = 0, due4 = 0; // a workout planned for today is due once you have done it
+  for (let d = start; iso(d) <= now; d = addDays(d, 1)) if (train().includes((d.getDay() + 6) % 7) && (iso(d) < now || D.days.get(now)?.workouts.length)) { due++; if (d >= recent) due4++; }
+  const done4 = times.filter(t => t >= +recent).length, since = Math.min(28, Math.round((day0 - start) / 864e5)), pace = done4 / since * 7;
+  out.behind = Math.min(due, total) - times.length; out.slipping = due4 - done4 > 1;
+  if (since >= 14 && pace > 0 && pace < per * .9 && done < total) out.late = addDays(day0, Math.ceil((total - done) / pace * 7));
+  return out;
+}
+const list = names => names.length > 2 ? `${names.slice(0, 2).join(', ')} and ${names.length - 2} more` : names.join(' and ');
+const dateText = d => d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
+function onTrack(D, all) {
+  const s = schedule(D), rated = all.filter(l => ['up', 'ok', 'down'].includes(l.state)), low = rated.filter(l => l.state === 'down'), high = rated.filter(l => l.state === 'up'), weak = low.length > 1 && low.length > rated.length / 3, over = s.done >= s.total;
+  const [state, title] = over ? ['up', 'Program done'] : !D.first ? ['new', 'Ready to start'] : s.slipping && weak ? ['down', 'Falling behind'] : s.slipping ? ['down', 'Behind on workouts'] : weak ? ['down', 'Strength is slipping'] : !low.length && high.length && high.length >= rated.length / 2 && s.behind <= 0 ? ['up', 'Ahead of plan'] : ['ok', 'On track'];
+  const strong = !rated.length ? '' : low.length ? ` ${list(low.map(l => l.x.name))} ${low.length > 1 ? 'are missing their' : 'is missing its'} targets.` : high.length ? ` ${high.length} of ${some(rated.length, 'main lift')} ${high.length > 1 ? 'are' : 'is'} going better than planned.` : ' Your main lifts are on target.';
+  const time = !D.first || over ? '' : s.behind > 0 ? ` You are ${some(s.behind, 'workout')} behind the calendar.` : s.behind < 0 ? ` You are ${some(-s.behind, 'workout')} ahead of the calendar.` : ' You are right on schedule.';
+  const share = n => `${Math.min(100, n / s.total * 100).toFixed(1)}%`;
+  return h('section', { class: 'card track ' + state }, h('h2', {}, h('i', { 'aria-hidden': 'true' }, MARKS[state]), title), h('p', {}, (time + strong).trim() || `${s.total} workouts over ${some(plan().weeks, 'week')}.`),
+    h('div', { class: 'road', role: 'img', 'aria-label': `${s.done} of ${s.total} workouts done` + (s.behind > 0 ? `, ${s.done + s.behind} planned by now` : '') }, h('i', { style: `width:${share(s.done)}` }), D.first && !over && s.behind > 0 ? h('b', { style: `left:${share(s.done + s.behind)}` }) : null),
+    h('div', { class: 'ends' }, h('span', {}, h('b', {}, String(s.done)), ` of ${s.total} workouts`), D.first && !over && s.behind > 0 ? h('span', { class: 'mark' }, 'planned by now') : null),
+    s.end && !over ? h('p', { class: 'mute' }, `Keep to ${s.per} a week and you finish ${dateText(s.end)}.${s.late && s.late > addDays(s.end, 6) ? ` At your pace of the last four weeks, ${dateText(s.late)}.` : ''}`) : null,
+    h('button', { class: 'link more', tap: () => openSheet('How this is worked out',
+      h('p', {}, 'Workouts: what you have done against the days your plan had, counted from your first workout. Two or more missed in the last four weeks counts as behind.'),
+      h('p', {}, 'Lifts: the last three hard weeks against their targets. Beating them by one or more on average is ahead. Missing two of the three, or falling two or more short in total, is behind. Easy weeks do not count.'),
+      h('p', {}, 'A lift you skipped or swapped the last two times is on hold.'), h('button', { class: 'big', tap: shut }, 'Got it')) }, 'How this is worked out'));
+}
+/** A small line without a scale, to compare shapes at a glance. */
+function spark(pts) {
+  const W = 92, H = 34, v = s$('svg', { viewBox: `0 0 ${W} ${H}`, class: 'spark', 'aria-hidden': 'true' }); if (!pts.length) return v;
+  const ys = pts.map(p => p[1]), mid = (Math.max(...ys) + Math.min(...ys)) / 2, half = Math.max((Math.max(...ys) - Math.min(...ys)) / 2, mid * .02) || 1, a = pts[0][0], b = Math.max(pts.at(-1)[0], a + 3);
+  const P = pts.map(([w, y]) => [6 + (w - a) / (b - a) * (W - 12), H / 2 - (y - mid) / half * (H / 2 - 6)]), d = 'M' + P.map(p => p.map(n => n.toFixed(1)).join(' ')).join('L');
+  if (P.length > 1) { soft(v, `${d}L${P.at(-1)[0].toFixed(1)} ${H}L${P[0][0].toFixed(1)} ${H}Z`, YOU, 0, H); v.append(s$('path', { d, fill: 'none', stroke: YOU, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' })); }
+  v.append(s$('circle', { cx: P.at(-1)[0], cy: P.at(-1)[1], r: 4, fill: YOU, stroke: '#15110f', 'stroke-width': 2 })); return v;
+}
+/** Every main lift on one card. Tap one to see its chart. */
+function board(all) {
+  if (!all.length) return null;
+  const tm = all.some(l => l.x.tm);
+  return h('section', { class: 'card' }, h('h2', {}, 'Your lifts'), h('p', { class: 'mute' }, tm ? 'Training max and how it has changed since the start.' : 'Weight and how it has changed since the start.'),
+    all.map(l => h('button', { class: 'lane', 'aria-label': `${l.x.name}: ${l.say}. Show its chart`, tap: () => { chosen = l.x.row; LS.set('chart', chosen); draw(); document.getElementById('strength')?.scrollIntoView({ block: 'start', behavior: calm.matches ? 'auto' : 'smooth' }); } },
+      h('span', {}, l.x.name, h('small', { class: l.state }, h('i', { 'aria-hidden': 'true' }, MARKS[l.state]), l.say)), spark(l.line), h('span', {}, l.now == null ? '\u2013' : comma(l.now), h('small', {}, l.line.length > 1 ? (Math.round(l.gain) ? signed(l.gain) + '%' : 'No change') : l.body ? 'reps' : each(l.x.name))))));
+}
+/** Cardio minutes for each of the last twelve calendar weeks. */
+function cardioCard(D) {
+  const now = monday(new Date()), N = 12, wk = n => addDays(now, (n - N) * 7), by = new Map();
+  D.days.forEach((on, k) => on.cardio.forEach(c => { const n = N - Math.round((now - monday(new Date(k + 'T12:00'))) / 6048e5), b = by.get(n) || { min: 0, mi: 0, n: 0 }; b.min += num(c.minutes) || 0; b.mi += num(c.miles) || 0; b.n++; by.set(n, b); }));
+  const pts = Array.from({ length: N }, (_, i) => [i + 1, by.get(i + 1)?.min || 0]), used = pts.findIndex(p => p[1]); if (used < 0) return null;
+  const short = d => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }), get = n => by.get(n) || { min: 0, mi: 0, n: 0 };
+  return h('section', { class: 'card' }, h('h2', {}, 'Cardio'), h('p', { class: 'mute' }, 'Minutes each week.'),
+    plot({ title: 'Cardio minutes by week', bar: true, room: 30, span: N, axis: 'Week starting', tick: n => short(wk(n)), when: n => `Week of ${short(wk(n))}`, marks: [{ color: YOU, pts: pts.slice(used) }], read: n => [[null, comma(get(n).min), 'min'], [null, String(get(n).n), get(n).n === 1 ? 'session' : 'sessions'], ...(get(n).mi ? [[null, get(n).mi.toFixed(1), 'mi']] : [])] }));
 }
 
 /* ---------- progress: charts ---------- */
@@ -889,6 +1125,8 @@ function story(row) {
   }
   return { mode, weeks, last, body: weeks[0].L.body };
 }
+/** Each point as the average of itself and the two before it. One good or bad day hardly moves it. */
+const smooth = pts => pts.map((p, i) => { const last = pts.slice(Math.max(0, i - 2), i + 1); return [p[0], last.reduce((a, b) => a + b[1], 0) / last.length]; });
 /** Pounds moved in a week: weight times every rep, counting both dumbbells. */
 function volumes() {
   const by = new Map(logNow().map(r => [r[0], r[6].split(',').map(Number)])), out = [];
@@ -899,6 +1137,7 @@ function volumes() {
       const n = g.sets ?? g.good ?? L.lo, reps = s?.length && (x.kind !== 'last' || s.length > 1) ? s : x.kind === 'last' ? [...Array(Math.max(0, L.lo - 1)).fill(L.norm ?? 0), g.last] : x.kind === 'total' ? [g.total] : x.kind === 'each' ? g.each : Array(n).fill(L.norm ?? 0);
       sum += reps.reduce((a, r, i) => a + (r || 0) * (nth(L.weight, i) || 0), 0) * (each(L.name) === 'lb each' ? 2 : 1);
     });
+    logNow().forEach(r => { if (r[2] === w && r[0].startsWith(tab() + ' ') && (r[7] || isExtra(r[0])) && num(r[5])) sum += num(r[5]) * repsOf(r).reduce((a, b) => a + b, 0) * (each(r[4]) === 'lb each' ? 2 : 1); });
     if (sum) out.push([w, sum]);
   }
   return out;
@@ -906,11 +1145,12 @@ function volumes() {
 const nice = x => { const p = 10 ** Math.floor(Math.log10(x)); return [1, 2, 5, 10].find(k => k * p >= x - 1e-9) * p; };
 /**
  * One chart by program week. Slide a finger or use the arrow keys to read a week.
- * o: title, marks [{ color, dots, pts: [[week, value]] }], bar, room (least height of the scale), read(week) -> lines of [color, value, label]
+ * o: title, marks [{ color, dots, only (dots without a line), area, pts: [[week, value]] }], bar, room (least height of the scale), read(week) -> lines of [color, value, label, true for a dot]
+ * For a chart that does not follow the program: span (how many weeks), tick(n) and when(n) for its labels, axis for the line below.
  */
 function drawPlot(o, W) {
   const H = 176, L = 38, R = 10, T = 10, B = 24, all = o.marks.flatMap(m => m.pts.map(p => p[1])), known = [...new Set(o.marks.flatMap(m => m.pts.map(p => p[0])))].sort((a, b) => a - b);
-  const span = Math.min(plan().weeks, Math.ceil(known.at(-1) / 7) * 7), skip = span > 28 ? 14 : 7, band = (W - L - R) / span, X = w => L + (w - .5) * band;
+  const span = o.span || Math.min(plan().weeks, Math.ceil(known.at(-1) / 7) * 7), skip = span > 28 ? 14 : 7, band = (W - L - R) / span, X = w => L + (w - .5) * band;
   let lo = Math.min(...all), hi = Math.max(...all);
   if (o.bar) { lo = Math.min(0, lo); hi = Math.max(0, hi); }
   if (hi - lo < o.room) { const gap = o.room - (hi - lo); hi += o.bar ? gap : gap / 2; if (!o.bar) lo -= gap / 2; }
@@ -918,7 +1158,7 @@ function drawPlot(o, W) {
   const v = s$('svg', { viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: 'img', 'aria-label': `${o.title}. Use the left and right arrow keys to read each week.` }), add = (tag, a, to = v) => { const e = s$(tag, a); to.append(e); return e; };
   const label = (x, y, t, anchor) => { add('text', { x, y, 'text-anchor': anchor, class: 'tick' }).textContent = t; };
   for (let y = y0; y <= y1 + 1e-9; y += step) { add('line', { x1: L, x2: W - R, y1: Y(y), y2: Y(y), stroke: y === 0 && o.bar ? '#6b605a' : '#ffffff1f' }); label(L - 6, Y(y) + 4, y1 >= 10000 && y ? (y / 1000) + 'K' : (o.signed && y > 0 ? '+' : '') + comma(y).replace('-', '\u2212'), 'end'); }
-  Array.from({ length: span }, (_, i) => i + 1).filter(w => span <= 7 || w === 1 || w % skip === 0).forEach(w => label(X(w), H - 6, w, 'middle'));
+  Array.from({ length: span }, (_, i) => i + 1).filter(w => o.tick ? (span - w) % 3 === 0 : span <= 7 || w === 1 || w % skip === 0).forEach(w => label(X(w), H - 6, o.tick ? o.tick(w) : w, 'middle'));
   const hair = add('line', { y1: T, y2: H - B, stroke: '#ffffff66' }), bars = new Map();
   for (const m of o.marks) {
     if (o.bar) {
@@ -928,22 +1168,30 @@ function drawPlot(o, W) {
         bars.set(wk, val === 0 ? add('circle', { cx: X(wk), cy: z, r: 4, fill: m.color, stroke: '#15110f', 'stroke-width': 2 }) : add('path', { d: `M${x} ${z}V${y + r * s}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r * s}V${z}Z`, fill: m.color }));
       });
     } else {
-      add('path', { d: 'M' + m.pts.map(([wk, val]) => `${X(wk).toFixed(1)} ${Y(val).toFixed(1)}`).join('L'), fill: 'none', stroke: m.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
-      (m.dots ? m.pts : m.pts.slice(-1)).forEach(([wk, val]) => add('circle', { cx: X(wk), cy: Y(val), r: 4.5, fill: m.color, stroke: '#15110f', 'stroke-width': 2 }));
+      const d = 'M' + m.pts.map(([wk, val]) => `${X(wk).toFixed(1)} ${Y(val).toFixed(1)}`).join('L');
+      if (m.area && m.pts.length > 1) soft(v, `${d}L${X(m.pts.at(-1)[0]).toFixed(1)} ${H - B}L${X(m.pts[0][0]).toFixed(1)} ${H - B}Z`, m.color, T, H - B);
+      if (!m.only) add('path', { d, fill: 'none', stroke: m.color, 'stroke-width': 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+      (m.dots || m.only ? m.pts : m.pts.slice(-1)).forEach(([wk, val]) => add('circle', { cx: X(wk), cy: Y(val), r: m.only ? 4 : 5, fill: m.only ? '#15110f' : m.color, stroke: m.only ? m.color : '#15110f', 'stroke-width': m.only ? 1.75 : 2 }));
     }
   }
   const read = h('div', { class: 'read', 'aria-live': 'polite' }), rest = o.rest ?? known.at(-1); let sel = 0;
   const show = w => {
     if (w === sel) return; sel = w; hair.setAttribute('x1', X(w)); hair.setAttribute('x2', X(w)); hair.setAttribute('visibility', o.bar ? 'hidden' : 'visible');
     bars.forEach((e, k) => e.setAttribute('opacity', k === w ? 1 : .55));
-    read.replaceChildren(h('span', { class: 'wk' }, 'Week ' + w), ...o.read(w).map(([color, value, name]) => h('span', {}, color ? h('i', { style: `background:${color}` }) : null, h('b', {}, value), ' ' + name)));
+    read.replaceChildren(h('span', { class: 'wk' }, o.when ? o.when(w) : 'Week ' + w), ...o.read(w).map(([color, value, name, dot]) => h('span', {}, color ? h('i', { class: dot ? 'dot' : null, style: dot ? `border-color:${color}` : `background:${color}` }) : null, h('b', {}, value), ' ' + name)));
   };
   const near = e => { const r = v.getBoundingClientRect(), w = ((e.clientX - r.left) / r.width * W - L) / band + .5; show(known.reduce((a, b) => Math.abs(b - w) < Math.abs(a - w) ? b : a)); };
   v.addEventListener('pointerdown', near); v.addEventListener('pointermove', near);
   v.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') show(rest); });
   v.addEventListener('keydown', e => { const n = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0; if (n) { e.preventDefault(); show(known[Math.min(known.length - 1, Math.max(0, known.indexOf(sel) + n))]); } });
   show(rest);
-  return [read, v, h('p', { class: 'axis' }, 'Program week')];
+  return [read, v, h('p', { class: 'axis' }, o.axis || 'Program week')];
+}
+/** A soft fill below a line, fading out towards the bottom. */
+let fades = 0;
+function soft(v, d, color, y1, y2) {
+  const id = 'fade' + ++fades, g = s$('linearGradient', { id, x1: 0, x2: 0, y1, y2, gradientUnits: 'userSpaceOnUse' });
+  g.append(s$('stop', { offset: 0, 'stop-color': color, 'stop-opacity': .38 }), s$('stop', { offset: 1, 'stop-color': color, 'stop-opacity': 0 })); v.append(g, s$('path', { d, fill: `url(#${id})` }));
 }
 /** Draws a chart at the width it really has, and again when that changes, such as when the phone folds or turns. */
 function plot(o) {
@@ -961,18 +1209,19 @@ const OVER = { last: ['Last set against its target', 'rep'], rir: ['Reps left ag
 function strength() {
   const big = mainLifts(), x = big.find(b => b.row === chosen) || big[0]; if (!x) return null;
   const { mode, weeks, last, body } = story(x.row), pts = weeks.filter(w => w.value != null), at = w => weeks[w - 1], top = pts.at(-1), first = pts[0];
-  const unit = body ? 'reps' : each(x.name), what = mode === 'est' ? `${unit} estimated 1-rep max` : mode === 'max' ? `${unit} training max` : body ? 'reps in each set' : unit;
+  const unit = body ? 'reps' : each(x.name), what = mode !== 'load' ? `${unit} training max` : body ? 'reps in each set' : unit;
   const now = b => { const t = story(b.row), e = t.weeks.filter(w => w.value != null).at(-1); return e ? (t.body ? some(e.value, 'rep') : lb(b.name, e.value)) : 'Not logged'; };
   const choose = h('button', { class: 'choose', id: 'lift', 'aria-haspopup': 'dialog', tap: () => openSheet('Pick a lift', ...big.map(b => h('button', { class: 'opt', tap: () => { shut(); chosen = b.row; LS.set('chart', chosen); draw(); } }, h('span', {}, b.name), h('span', {}, now(b))))) }, h('h2', {}, x.name), h('span', {}, 'Change lift'));
   if (!top) return h('section', { class: 'card' }, choose, h('p', { class: 'mute' }, at(1).max != null ? `Your training max is ${lb(x.name, at(1).max)}. The charts start with your first logged week.` : 'The charts start with your first logged week.'));
-  const maxes = weeks.slice(0, last + 1).filter(w => w.max != null).map(w => [w.w, w.max]), overs = weeks.filter(w => w.over != null).map(w => [w.w, w.over]), gain = top.value - first.value, val = v => v != null ? comma(v) : '\u2013';
+  const maxes = weeks.slice(0, last + 1).filter(w => w.max != null).map(w => [w.w, w.max]), overs = weeks.filter(w => w.over != null).map(w => [w.w, w.over]), shown = mode === 'load' ? pts.map(w => [w.w, w.value]) : maxes, head = shown.at(-1)[1], gain = Math.round(head) - Math.round(shown[0][1]), best = mode === 'est' ? pts.reduce((a, b) => b.value > a.value ? b : a) : null, calm3 = mode === 'est' ? smooth(pts.map(w => [w.w, w.value])) : [], avg = new Map(calm3), val = v => v != null ? comma(v) : '\u2013';
   const [title, one] = OVER[x.kind] || [];
-  const line = mode === 'est' ? { title: `${x.name} estimated 1-rep max and training max by week`, marks: [{ color: PLAN, pts: maxes }, { color: YOU, dots: true, pts: pts.map(w => [w.w, w.value]) }], read: w => [[YOU, val(at(w).value), 'est. max'], [PLAN, val(at(w).max), 'training max']] }
-    : mode === 'max' ? { title: `${x.name} training max by week`, marks: [{ color: YOU, dots: true, pts: maxes }], read: w => [[null, val(at(w).max), `${unit} training max`]] }
-      : { title: `${x.name} ${body ? 'reps' : 'weight'} by week`, marks: [{ color: YOU, dots: true, pts: pts.map(w => [w.w, w.value]) }], read: w => [[null, val(at(w).value), unit]] };
+  const line = mode === 'est' ? { title: `${x.name} estimated 1-rep max and training max by week`, marks: [{ color: YOU, area: true, pts: calm3 }, { color: PLAN, pts: maxes }, { color: YOU, only: true, pts: pts.map(w => [w.w, w.value]) }], read: w => [[YOU, val(at(w).value), 'est. 1-rep max', true], ...(avg.has(w) ? [[YOU, val(avg.get(w)), '3-week average']] : []), [PLAN, val(at(w).max), 'training max']] }
+    : mode === 'max' ? { title: `${x.name} training max by week`, marks: [{ color: YOU, dots: true, area: true, pts: maxes }], read: w => [[null, val(at(w).max), `${unit} training max`]] }
+      : { title: `${x.name} ${body ? 'reps' : 'weight'} by week`, marks: [{ color: YOU, dots: true, area: true, pts: pts.map(w => [w.w, w.value]) }], read: w => [[null, val(at(w).value), unit]] };
   const rows = weeks.filter(w => w.L.done).reverse(), extra = mode === 'load' ? [] : mode === 'max' ? ['Training max'] : ['Est. max', 'Training max'];
-  return h('section', { class: 'card' }, choose,
-    h('p', { class: 'hero' }, h('b', { class: 'n' }, comma(top.value)), h('span', {}, what, first !== top ? h('br') : null, first !== top ? `${gain ? signed(gain) : 'No change'} since week ${first.w}` : null)),
+  return h('section', { class: 'card', id: 'strength' }, choose,
+    h('p', { class: 'hero' }, h('b', { class: 'n' }, comma(head)), h('span', {}, what, shown.length > 1 ? h('br') : null, shown.length > 1 ? `${gain ? signed(gain) : 'No change'} since week ${shown[0][0]}` : null)),
+    best && pts.length > 1 ? h('p', { class: 'mute' }, `Best estimated 1-rep max: ${lb(x.name, best.value)}, week ${best.w}.`) : null,
     h('h3', {}, mode === 'est' ? 'Strength' : mode === 'max' ? 'Training max' : body ? 'Reps' : 'Weight'), plot({ ...line, room: body ? 4 : 20, rest: top.w }),
     title && overs.length ? h('h3', {}, title) : null,
     title && overs.length ? plot({ title: `${x.name}: ${title.toLowerCase()} by week`, bar: true, signed: true, room: 3, marks: [{ color: YOU, pts: overs }], read: w => { const d = at(w).over; return [[null, d ? signed(d) : 'On target', d ? (Math.abs(d) === 1 ? one : one + 's') : ''], [null, tally(at(w).L), '']]; } }) : null,
@@ -986,21 +1235,22 @@ function volume() {
 }
 function records() {
   const best = mainLifts().map(x => [x, story(x.row).weeks.filter(w => w.value != null).reduce((a, b) => !a || b.value > a.value ? b : a, null)]).filter(r => r[1]);
-  return best.length ? h('section', { class: 'card' }, h('h2', {}, 'Best sets'), h('ul', { class: 'lifts' }, best.map(([x, b]) => h('li', {}, h('span', {}, x.name), h('span', {}, `${tally(b.L)}, week ${b.w}`))))) : null;
+  return best.length ? h('section', { class: 'card' }, h('h2', {}, 'Best sets'), h('ul', { class: 'lifts' }, best.map(([x, b]) => h('li', {}, h('span', {}, x.name), h('span', {}, `${tally(b.L)}, week ${b.w}`, b.w > 1 && b.w === story(x.row).last ? h('em', {}, 'New') : null))))) : null;
 }
 function progress() {
-  const D = ledger(), tile = (n, of, word) => h('div', {}, h('b', { class: 'n' }, String(n), of ? h('small', {}, of) : null), h('span', {}, word));
+  const D = ledger(), all = days().length ? mainLifts().map(standing) : [], tile = (n, of, word) => h('div', {}, h('b', { class: 'n' }, String(n), of ? h('small', {}, of) : null), h('span', {}, word));
   return h('div', { class: 'scr roomy' }, h('div', { class: 'fill scroll prog', style: 'justify-content:flex-start' }, h('div', { class: 'col' }, h('h1', { class: 'wear' }, 'Progress'),
     conn?.demo ? h('p', { class: 'mute', style: 'margin-bottom:12px' }, 'Sample data. Connect your spreadsheet to see your own.') : null,
-    h('div', { class: 'tiles' }, tile(D.week, ` of ${days().length}`, 'this week'), tile(D.streak, '', D.streak === 1 ? 'full week in a row' : 'full weeks in a row'), tile(D.missed.size, '', 'missed so far')),
-    calendar(D)), h('div', { class: 'col' }, days().length ? [strength(), volume(), records()] : null)),
+    days().length ? onTrack(D, all) : null,
+    h('div', { class: 'tiles' }, tile(D.week, ` of ${days().length}`, 'this week'), tile(D.streak, '', D.streak === 1 ? 'full week in a row' : 'full weeks in a row'), tile(D.missed.size, '', 'missed before this week')),
+    calendar(D)), h('div', { class: 'col' }, days().length ? [board(all), strength(), volume(), cardioCard(D), records()] : null)),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back')));
 }
 
 /* ---------- settings and first connection ---------- */
 function connect() {
   const first = !conn, demo = conn?.demo, u = h('input', { id: 'u', type: 'url', value: conn?.url || '', placeholder: 'https://script.google.com/macros/s/.../exec', autocomplete: 'off', autocapitalize: 'off', spellcheck: false }), k = h('input', { id: 'k', type: 'password', value: conn?.key || '', autocomplete: 'off' }), err = h('p', { class: 'err', role: 'alert', style: 'font-size:17px;margin-top:12px' });
-  const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); }) }, h('span', {}, label), val); });
+  const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories'], ['warm', 'Warm-ups']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); save(restsOp()); }) }, h('span', {}, label), val); });
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
   let sure = false;
@@ -1015,7 +1265,7 @@ function connect() {
       const other = !!conn && (demo || url !== conn.url), next = other || !conn?.tab ? { url, key } : { url, key, tab: conn.tab };
       if (other && !demo && queue.length && !sure) { sure = true; err.textContent = `${some(queue.length, 'entry', 'entries')} did not reach your current spreadsheet yet. Tap Save again to switch and lose ${queue.length === 1 ? 'it' : 'them'}.`; return; }
       if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
-      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep'].forEach(k => localStorage.removeItem('lift.' + k)); }
       conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }

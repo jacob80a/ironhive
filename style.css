@@ -112,6 +112,18 @@ button.tap{background:#ffffff14}
 .lifts li{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #ffffff24;font-size:18px;font-weight:600}
 .lifts li span:last-child{color:var(--mute);text-align:end;font-weight:500}
 .lifts li.k span:last-child{color:var(--ok)}
+.lifts li.no>*{opacity:.55}
+.lifts li small,.see small{display:block;color:var(--mute);font-size:15px;font-weight:500}
+.lifts li.more .see{color:var(--mute);min-height:32px}
+.picks h3{margin:16px 0 4px;color:var(--mute);font-size:16px}
+#sheet>.tall{display:flex;flex-direction:column;height:92dvh;max-height:92dvh;overflow:hidden}
+#sheet>.tall>*{flex:none}#sheet>.tall>.picks{flex:1;min-height:0;overflow-y:auto}
+.amt{display:grid;grid-template-columns:1fr 52px 84px 52px;align-items:center;gap:8px;border-top:1px solid var(--line);padding:9px 0}
+.amt label{margin:0;font-size:18px;font-weight:600;color:var(--ink)}.amt small{display:block;color:var(--mute);font-size:14px;font-weight:500}
+.amt button{height:48px;clip-path:var(--hex);background:#ffffff26;font-size:26px;font-weight:600}
+.amt input{min-height:48px;padding:0;text-align:center;font:italic 800 34px/1 Num,Impact,sans-serif}
+.amt+.big{margin-top:12px}
+.move.some{height:min(24vh,190px);margin:0 auto 8px}
 .sync{font-size:15px;color:var(--mute);text-align:center;min-height:44px;width:100%}
 .warn{background:#3a1512;padding:12px 14px;margin:0 0 12px;font-size:16px}
 label{display:block;font-weight:600;margin:14px 0 6px}
@@ -200,6 +212,7 @@ label{display:block;font-weight:600;margin:14px 0 6px}
 .read .wk{flex-basis:100%}
 .read b{color:var(--ink)}
 .read i{display:inline-block;width:14px;height:3px;margin-right:6px;vertical-align:middle}
+.read i.dot{width:9px;height:9px;border:2px solid;border-radius:50%;vertical-align:baseline}
 .axis{text-align:center;font-size:12px;color:var(--mute);margin-top:-4px}
 .more{padding:0;text-align:start}
 .card .lifts{margin:8px 0 0}
@@ -207,6 +220,23 @@ table{width:100%;border-collapse:collapse;font-size:16px;font-variant-numeric:ta
 th{color:var(--mute);font-size:14px;font-weight:600;vertical-align:bottom}
 th,td{text-align:end;padding:9px 0 9px 8px;border-bottom:1px solid var(--line)}
 th:first-child,td:first-child{text-align:start;padding-left:0}
+
+.track h2{font-size:40px;display:flex;align-items:center;gap:10px}
+.track h2 i{font:400 .55em/1 system-ui,sans-serif}
+.track>p{margin-top:6px;line-height:1.35}
+.track.up h2 i,.lane small.up i{color:var(--ok)}.track.down h2 i,.lane small.down i{color:#ff8a5c}
+.road{position:relative;height:14px;margin:14px 0 6px;background:#ffffff1f;clip-path:polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%)}
+.road i{position:absolute;inset:0 auto 0 0;min-width:8px;background:linear-gradient(90deg,#b8301f,#d9891a)}
+.road b{position:absolute;top:0;bottom:0;width:3px;margin-left:-1px;background:var(--ink)}
+.ends{display:flex;justify-content:space-between;font-size:15px;color:var(--mute)}.ends b{color:var(--ink)}
+.ends .mark::before{content:"";display:inline-block;width:3px;height:12px;margin-right:6px;vertical-align:-1px;background:var(--ink)}
+.lane{display:grid;grid-template-columns:minmax(0,1fr) 92px 70px;align-items:center;gap:10px;width:100%;min-height:58px;border-top:1px solid #ffffff24;text-align:start;font-size:18px;font-weight:600}
+.lane:first-of-type{margin-top:8px}
+.lane small{display:block;color:var(--mute);font-size:14px;font-weight:500}.lane small i{font-style:normal;font-size:11px;margin-right:5px}
+.lane>span:last-child{text-align:end;font-variant-numeric:tabular-nums}
+.spark{width:92px;height:34px;overflow:visible}
+.card .lifts em{margin-left:8px;padding:1px 7px;background:var(--ink);color:#15110f;font-size:13px;font-weight:700}
+#sheet p+p{margin-top:12px}#sheet p+.big{margin-top:16px}
 
 /* room for more: iPhone Duo folded, open and turned */
 .beside{display:none}
@@ -335,3 +365,15 @@ th:first-child,td:first-child{text-align:start;padding-left:0}
 .set .bar{display:none}
 .big,.two .q{min-height:48px}
 }
+/* Choosing an exercise: on wide screens the sheet is full height, and on short ones all of it scrolls. */
+#sheet .big+.link,#sheet>.tall>.link{display:block;margin:4px auto 0}
+@media (min-width:720px),(min-width:560px) and (max-height:500px){#sheet>.tall{height:100dvh;max-height:none;justify-content:flex-start}}
+@media (max-height:500px){#sheet>.tall{overflow-y:auto}#sheet>.tall>.picks{flex:none;overflow:visible}
+.amt{grid-template-columns:1fr 44px 60px 44px;gap:6px;padding:5px 0}.amt button,.amt input{height:42px;min-height:42px}.amt label{font-size:16px}.move.some{height:20vh}}
+/* long names, such as an exercise you typed yourself */
+#sheet h2.long{font-size:27px}
+.set h1.longer{font-size:min(7.6vw,34px)}
+.next h2{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+@media (max-height:700px) and (max-width:599px){.move.some{height:17vh}.amt{padding:6px 0}}
+@media (min-width:560px){.set h1.longer{font-size:min(5.6vh,34px)}}
+@media (min-width:560px) and (max-width:719px) and (max-height:500px){.tiles .n{font-size:32px;white-space:nowrap}.tiles small{font-size:17px}.lane{grid-template-columns:minmax(0,1fr) 56px 48px;gap:6px;font-size:16px}.spark{width:56px}.lane small{font-size:13px}}
