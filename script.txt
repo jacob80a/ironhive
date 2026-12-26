@@ -1,0 +1,129 @@
+/**
+ * Ironhive: connects the phone app to this spreadsheet.
+ * 1. Run setup() once. The key appears in the Execution log.
+ * 2. Deploy > New deployment > Web app. Execute as: Me. Access: Anyone.
+ */
+const PLAN = '4x', CARDIO = 'Cardio', SETS = 'Sets', WEEKS = 21, FIRST_ROW = 5, LAST_ROW = 49;
+
+function setup() {
+  const props = PropertiesService.getScriptProperties();
+  let key = props.getProperty('KEY');
+  if (!key) {
+    key = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '').slice(0, 40);
+    props.setProperty('KEY', key);
+  }
+  const ss = SpreadsheetApp.getActive();
+  props.setProperty('SHEET', ss.getId());
+  const plan = ss.getSheetByName(PLAN);
+  if (!plan) throw new Error('This is not the strength spreadsheet: the 4x tab is missing.');
+  // The template copies accessory reps into every later week, which makes them look done. Remove only those copies.
+  for (let w = 2; w <= WEEKS; w++) {
+    const r = plan.getRange(FIRST_ROW, 2 + (w - 1) * 7 + 4, LAST_ROW - FIRST_ROW + 1, 1);
+    r.getFormulas().forEach((f, i) => { if (/^=[A-Z]+\d+$/.test(f[0])) plan.getRange(FIRST_ROW + i, 2 + (w - 1) * 7 + 4).clearContent(); });
+  }
+  let c = ss.getSheetByName(CARDIO);
+  if (!c) {
+    c = ss.insertSheet(CARDIO, 1);
+    c.getRange(1, 1, 1, 7).setValues([['Date', 'Type', 'Minutes', 'Distance (mi)', 'Avg HR', 'Effort', 'Notes']]).setFontWeight('bold');
+    c.getRange('A:A').setNumberFormat('yyyy-mm-dd');
+  }
+  let s = ss.getSheetByName(SETS);
+  if (!s) {
+    s = ss.insertSheet(SETS, 2);
+    s.getRange('A:A').setNumberFormat('@');
+    s.getRange('G:G').setNumberFormat('@');
+    s.getRange(1, 1, 1, 7).setValues([['ID', 'Date', 'Week', 'Day', 'Exercise', 'Weight', 'Reps each set']]).setFontWeight('bold');
+    s.setFrozenRows(1);
+  }
+  if (c.getMaxColumns() < 8) c.insertColumnsAfter(c.getMaxColumns(), 8 - c.getMaxColumns());
+  c.getRange(1, 8).setValue('ID').setFontWeight('bold');
+  c.getRange('H:H').setNumberFormat('@');
+  console.log('Your key (keep it private): ' + key);
+}
+
+/** Run this if you ever lose your phone. Then run setup() for a new key. */
+function resetKey() {
+  PropertiesService.getScriptProperties().deleteProperty('KEY');
+}
+
+function doGet() {
+  return ContentService.createTextOutput('Ironhive is running. Paste this page\'s address into the app.');
+}
+
+function doPost(e) {
+  let out;
+  try {
+    const props = PropertiesService.getScriptProperties(), key = props.getProperty('KEY');
+    const req = JSON.parse(e.postData.contents);
+    if (!key || req.key !== key) out = { ok: false, code: 'key' };
+    else {
+      const lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try {
+        const ss = SpreadsheetApp.openById(props.getProperty('SHEET'));
+        (req.ops || []).slice(0, 100).forEach(op => op.type === 'cardio' ? saveCardio(ss, op) : saveLift(ss, op));
+        SpreadsheetApp.flush();
+        const cardio = ss.getSheetByName(CARDIO), n = cardio.getLastRow(), from = Math.max(2, n - 9);
+        out = {
+          ok: true,
+          grid: ss.getSheetByName(PLAN).getRange(1, 1, LAST_ROW, 1 + WEEKS * 7).getDisplayValues(),
+          cardio: n > 1 ? cardio.getRange(from, 1, n - from + 1, 8).getDisplayValues() : []
+        };
+      } finally { lock.releaseLock(); }
+    }
+  } catch (err) {
+    out = { ok: false, code: 'error', message: String(err && err.message || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function num(v, min, max, what) {
+  const n = Number(v);
+  if (v === '' || v === null || !isFinite(n) || n < min || n > max) throw new Error('Bad ' + what);
+  return n;
+}
+/** Plain text only: a value starting with = + - @ must never become a formula. */
+function text(v) {
+  const s = String(v == null ? '' : v).slice(0, 300);
+  return /^[=+\-@']/.test(s) ? "'" + s : s;
+}
+
+function saveLift(ss, op) {
+  const week = num(op.week, 1, WEEKS, 'week'), row = num(op.row, FIRST_ROW, LAST_ROW, 'row');
+  const reps = num(op.reps, 0, 100, 'reps'), weight = num(op.weight, 0, 1500, 'weight');
+  if (week % 1 || row % 1 || reps % 1) throw new Error('Bad number');
+  const sh = ss.getSheetByName(PLAN), col = 2 + (week - 1) * 7;
+  const name = sh.getRange(row, 1).getDisplayValue();
+  if (!name || name !== op.name || / TM$|^Day |^Accessories$/.test(name)) throw new Error('The sheet layout changed: expected ' + op.name + ' on row ' + row);
+  const main = / TM$/.test(sh.getRange(row - 1, 1).getDisplayValue());
+  const planned = sh.getRange(row, col), noteCell = sh.getRange(row, col + 6);
+  let note = noteCell.getDisplayValue().replace(/^Used [\d.]+ lb\.? ?/, '');
+  if (Number(planned.getDisplayValue()) !== weight) {
+    if (main) note = ('Used ' + weight + ' lb. ' + note).trim(); // the program's own weight formula stays intact
+    else planned.setValue(weight);                               // later weeks copy this one forward
+  }
+  noteCell.setValue(text(note));
+  sh.getRange(row, col + 4).setValue(reps);
+
+  const log = ss.getSheetByName(SETS), id = week + '-' + row;
+  const line = [id, new Date(num(op.at, 1e12, 1e14, 'time')), week, num(op.day, 1, 4, 'day'), text(name), weight,
+    (op.sets || []).slice(0, 20).map(x => num(x, 0, 100, 'set')).join(', ')];
+  log.getRange(find(log, 1, id) || log.getLastRow() + 1, 1, 1, 7).setValues([line]);
+}
+
+function saveCardio(ss, op) {
+  const sh = ss.getSheetByName(CARDIO), id = text(op.id).slice(0, 60);
+  if (!id) throw new Error('Bad id');
+  if (!/^\d{4}-\d\d-\d\d$/.test(op.date)) throw new Error('Bad date');
+  const opt = (v, max, what) => v === '' || v == null ? '' : num(v, 0, max, what);
+  const line = [op.date, text(op.kind), num(op.minutes, 1, 1000, 'minutes'), opt(op.miles, 500, 'miles'), opt(op.hr, 250, 'heart rate'), text(op.effort), text(op.note), id];
+  sh.getRange(find(sh, 8, id) || sh.getLastRow() + 1, 1, 1, 8).setValues([line]);
+}
+
+/** Row holding this ID, so sending the same entry twice never makes a duplicate. */
+function find(sh, col, id) {
+  const n = sh.getLastRow();
+  if (n < 2) return 0;
+  const i = sh.getRange(2, col, n - 1, 1).getDisplayValues().findIndex(r => r[0] === String(id));
+  return i < 0 ? 0 : i + 2;
+}
