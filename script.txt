@@ -29,6 +29,8 @@ function setup() {
   setsTab(ss);
   console.log('Training tabs found: ' + tabs.map(t => t.name).join(', '));
   console.log('Your key (keep it private): ' + key);
+  try { pushKeys(props); timer(true); console.log('Reminders: ready. Turn them on in the app, under Settings.'); }
+  catch (err) { console.log('Reminders: not ready. ' + (err && err.message || err)); }
   const g = props.getProperty('GARMIN_KEY') ? garminImport(ss, props, garminList(props, true)) : null;
   console.log(!g ? 'Garmin: not set up. That is fine if you do not use it.' : g.error ? 'Garmin: ' + g.message : 'Garmin: connected. New cardio added: ' + g.added);
 }
@@ -117,15 +119,17 @@ function readRests(ss) {
 }
 function saveRests(ss, op) {
   const list = Object.keys(RESTS).filter(k => op.rests && op.rests[k] != null).map(k => [k, Math.round(num(op.rests[k], 5, 3600, 'rest time'))]);
+  saveSettings(ss, list.map(x => [RESTS[x[0]], x[1], 'Seconds']));
+}
+/** Writes lines of [setting, value, what to enter] in the App settings tab, each on its own row. */
+function saveSettings(ss, lines) {
   let sh = ss.getSheetByName(SETTINGS);
-  if (!sh) {
-    sh = ss.insertSheet(SETTINGS, ss.getSheets().length);
-    sh.getRange(1, 1, 1, 2).setValues([['Setting', 'Seconds']]).setFontWeight('bold');
-  }
-  list.forEach(x => {
-    const names = sh.getRange(1, 1, sh.getLastRow(), 1).getDisplayValues(), i = names.findIndex(r => r[0].trim() === RESTS[x[0]]);
-    if (i >= 0) sh.getRange(i + 1, 2).setValue(x[1]);
-    else sh.getRange(sh.getLastRow() + 1, 1, 1, 2).setValues([[RESTS[x[0]], x[1]]]);
+  if (!sh) sh = ss.insertSheet(SETTINGS, ss.getSheets().length);
+  if (sh.getRange(1, 2).getDisplayValue() !== 'Value') sh.getRange(1, 1, 1, 3).setValues([['Setting', 'Value', 'What to enter']]).setFontWeight('bold');
+  lines.forEach(x => {
+    const names = sh.getRange(1, 1, sh.getLastRow(), 1).getDisplayValues(), i = names.findIndex(r => r[0].trim() === x[0]), at = i >= 0 ? i + 1 : sh.getLastRow() + 1;
+    if (typeof x[1] === 'string') sh.getRange(at, 2).setNumberFormat('@'); // keeps 7:00 AM as you see it
+    sh.getRange(at, 1, 1, 3).setValues([x]);
   });
 }
 
@@ -144,6 +148,7 @@ function doPost(e) {
     const props = PropertiesService.getScriptProperties(), key = props.getProperty('KEY');
     const req = JSON.parse(e.postData.contents);
     if (!key || req.key !== key) out = { ok: false, code: 'key' };
+    else if (req.push) out = { ok: true, push: pushRequest(props, req.push) };
     else if (req.garmin) {
       // Garmin gets a request of its own, and is asked before the lock, so a slow answer never holds up a lift.
       const got = garminList(props), lock = LockService.getScriptLock();
@@ -166,13 +171,14 @@ function doPost(e) {
             else if (op.type === 'own' || op.type === 'skip') saveOther(ss, op);
             else if (op.type === 'drop') dropOther(ss, op);
             else if (op.type === 'rests') saveRests(ss, op);
+            else if (op.type === 'remind') saveRemind(ss, op);
             else saveLift(ss, op);
           }
           catch (err) { bad.push({ i: i, message: String(err && err.message || err) }); }
         });
         SpreadsheetApp.flush();
         const tabs = planTabs(ss), pick = n => tabs.find(t => t.name === n), tab = (pick(req.tab) || pick('4x') || tabs[0]).name;
-        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 2, rests: readRests(ss) };
+        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 3, rests: readRests(ss), remind: readRemind(ss), push: pushKey(props) };
       } finally { lock.releaseLock(); }
     }
   } catch (err) {
@@ -372,6 +378,209 @@ function garminImport(ss, props, got) {
   props.setProperty('GARMIN_SEEN', JSON.stringify(seen.slice(-300)));
   props.setProperty('GARMIN_OK', String(Date.now()));
   return { added: added };
+}
+
+/* ---------- reminders ---------- */
+/* Your phone writes the message for each training day and leaves it here. A timer looks every five minutes whether one is due,
+   checks in the sheet that the workout is really not done yet, and sends it straight to Apple's or Google's push service. */
+const REMIND = { am: 'Reminder: workout today', pm: 'Reminder: not done yet', off: 'Reminder: make-up on a day off' };
+const REMIND_AT = { am: '07:00', pm: '20:30', off: 'on' };
+const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(push\.apple\.com|fcm\.googleapis\.com|push\.services\.mozilla\.com|notify\.windows\.com)\//;
+
+/** Reminder times as { am: '07:00', pm: 'off', off: 'on' }, or null while the App settings tab has none. An empty cell means off. */
+function readRemind(ss) {
+  const sh = ss.getSheetByName(SETTINGS), out = {};
+  if (!sh) return null;
+  const rows = sh.getRange(1, 1, Math.max(1, sh.getLastRow()), 2).getDisplayValues();
+  for (const k in REMIND) {
+    const row = rows.find(r => r[0].trim() === REMIND[k]); if (!row) continue;
+    const v = row[1].trim(), t = v.match(/^(\d{1,2})(?::(\d\d))?(?::\d\d)?\s*([ap])?\.?(?:m\.?)?$/i);
+    if (/^(off|no|false)?$/i.test(v)) out[k] = 'off';
+    else if (k === 'off') out[k] = 'on';
+    else if (t) { const hour = t[3] ? t[1] % 12 + (/p/i.test(t[3]) ? 12 : 0) : +t[1]; if (hour < 24 && +(t[2] || 0) < 60) out[k] = ('0' + hour).slice(-2) + ':' + (t[2] || '00'); }
+  }
+  return Object.keys(out).length ? out : null;
+}
+function saveRemind(ss, op) {
+  const list = Object.keys(REMIND).filter(k => op.remind && op.remind[k] != null).map(k => {
+    const v = String(op.remind[k]), t = v.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+    if (v !== 'off' && !(k === 'off' ? v === 'on' : t)) throw new Error('Bad reminder time');
+    return [REMIND[k], v === 'off' ? 'Off' : v === 'on' ? 'On' : (t[1] % 12 || 12) + ':' + t[2] + (t[1] < 12 ? ' AM' : ' PM'), k === 'off' ? 'On or Off' : 'A time such as 7:00 AM, or Off'];
+  });
+  saveSettings(ss, list);
+}
+
+function stored(props, name, none) { try { return JSON.parse(props.getProperty(name)) || none; } catch (err) { return none; } }
+/** The timer. It exists only while a phone wants reminders, or from setup() until the first one does. */
+function timer(on) {
+  const mine = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'remind');
+  if (on && !mine.length) ScriptApp.newTrigger('remind').timeBased().everyMinutes(5).create();
+  if (!on) mine.forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+/** What a phone asks: turn reminders on or off, or here are the newest messages. */
+function pushRequest(props, p) {
+  let subs = stored(props, 'PUSH_SUBS', []);
+  if (p.off) {
+    subs = subs.filter(s => s.endpoint !== p.off); props.setProperty('PUSH_SUBS', JSON.stringify(subs));
+    if (!subs.length) timer(false);
+    return { on: false };
+  }
+  const s = p.sub || {}, k = s.keys || {}, sub = { endpoint: String(s.endpoint || ''), p256dh: String(k.p256dh || ''), auth: String(k.auth || '') };
+  if (!PUSH_HOSTS.test(sub.endpoint) || sub.endpoint.length > 1000 || fromBase64(sub.p256dh).length !== 65 || fromBase64(sub.auth).length !== 16) throw new Error('This phone sent an address the sheet cannot use');
+  if (!/^https?:\/\/[^\s"<>]{1,300}$/.test(p.app)) throw new Error('Bad app address');
+  Utilities.formatDate(new Date(), String(p.zone), 'HH'); // stops here when the time zone is not a real one
+  const cut = (v, n) => String(v == null ? '' : v).slice(0, n), date = v => { if (!/^\d{4}-\d\d-\d\d$/.test(v)) throw new Error('Bad date'); return v; };
+  const days = (p.days || []).slice(0, 7).map(d => ({
+    d: num(d.d, 1, 7, 'day'), w: num(d.w, 1, 200, 'week'), wd: num(d.wd, 0, 6, 'weekday'), on: date(d.on), all: num(d.all, 0, 60, 'count'),
+    title: cut(d.title, 120), body: cut(d.body, 700), late: cut(d.late, 120), short: cut(d.short, 400), miss: cut(d.miss, 120),
+    lifts: (d.lifts || []).slice(0, 30).map(x => [num(x[0], 3, 5000, 'row'), num(x[1], 2, 5000, 'column'), cut(x[2], 60)])
+  }));
+  const keep = {}; for (let i = 0; i < 7; i++) keep['PUSH_DAY' + i] = JSON.stringify(days[i] || null);
+  keep.PUSH_SUBS = JSON.stringify(subs.filter(x => x.endpoint !== sub.endpoint).concat(sub).slice(-5));
+  keep.PUSH_PLAN = JSON.stringify({ tab: cut(p.tab, 100), zone: String(p.zone), app: String(p.app), done: p.done ? date(p.done) : '' });
+  props.setProperties(keep);
+  timer(true);
+  if (!p.test) return { on: true };
+  const sent = pushSend(props, sub, { title: cut(p.test.title, 120), body: cut(p.test.body, 700) }, String(p.app));
+  return { on: !sent.gone, sent: sent.ok, message: sent.message };
+}
+
+/** Runs every five minutes. Works out whether a reminder is due now, and sends it once. */
+function remind(e, at) {
+  try {
+    const props = PropertiesService.getScriptProperties(), subs = stored(props, 'PUSH_SUBS', []), plan = stored(props, 'PUSH_PLAN', null);
+    if (!subs.length || !plan) return;
+    const [day, clock] = Utilities.formatDate(at || new Date(), plan.zone, 'yyyy-MM-dd HH:mm').split(' '), past = t => { const m = x => x.slice(0, 2) * 60 + +x.slice(3); return m(clock) - m(t); };
+    const ss = SpreadsheetApp.openById(props.getProperty('SHEET')), set = Object.assign({}, REMIND_AT, readRemind(ss));
+    const now = t => t !== 'off' && past(t) >= 0 && past(t) < 180; // three hours late is too late
+    if (plan.done === day || !now(set.am) && !now(set.pm)) return;
+    const move = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10), wd = (new Date(day + 'T00:00:00Z').getUTCDay() + 6) % 7, monday = move(day, -wd);
+    const notes = [0, 1, 2, 3, 4, 5, 6].map(i => stored(props, 'PUSH_DAY' + i, null)).filter(Boolean), today = notes.find(n => n.wd === wd && n.on <= day);
+    let kind = '', note = today, id = '';
+    if (today) { kind = now(set.pm) ? 'pm' : 'am'; id = day + ' ' + kind; }
+    else if (set.off === 'on' && now(set.am !== 'off' ? set.am : set.pm)) {
+      // A day off: the latest workout of this week that is still open. Once for each one you missed.
+      const open = notes.map(n => ({ n: n, was: move(monday, n.wd) })).filter(x => x.was < day && x.was >= x.n.on).sort((a, b) => a.was < b.was ? 1 : -1)[0];
+      if (open) { kind = 'off'; note = open.n; id = open.was + ' off ' + note.d; }
+    }
+    let sent = stored(props, 'PUSH_SENT', []);
+    if (!kind || sent.includes(id)) return;
+    const left = stillOpen(ss, plan.tab, note), n = note.lifts.length;
+    let done = !left.length;
+    if (!done) {
+      const some = left.length < note.all, names = left.map(x => x[2]), last = names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] : names[0];
+      const message = some && kind !== 'am' ? { title: '\ud83d\udcaa ' + left.length + (left.length === 1 ? ' lift' : ' lifts') + ' left on Day ' + note.d, body: last + '. You are almost there.' }
+        : kind === 'am' ? { title: note.title, body: note.body } : kind === 'pm' ? { title: note.late, body: note.short } : { title: note.miss, body: note.body };
+      const res = subs.map(s => pushSend(props, s, message, plan.app + '?go=' + note.d));
+      done = res.some(r => r.ok) || res.every(r => r.gone);
+      if (!done) console.log('Reminder not sent: ' + res.map(r => r.message).join('; '));
+    }
+    if (done) props.setProperty('PUSH_SENT', JSON.stringify(sent.concat(id).slice(-20)));
+  } catch (err) { console.log('Reminder: ' + (err && err.message || err)); }
+}
+/** The lifts of one day with nothing in the Sets tab and nothing typed in the plan. */
+function stillOpen(ss, tab, note) {
+  const sh = ss.getSheetByName(tab), log = setsTab(ss), n = log.getLastRow(), ids = n < 2 ? [] : log.getRange(2, 1, n - 1, 1).getDisplayValues().map(r => r[0]);
+  return note.lifts.filter(x => {
+    if (ids.includes(tab + ' ' + note.w + '-' + x[0])) return false;
+    if (!sh || x[0] > sh.getLastRow() || x[1] > sh.getLastColumn()) return true;
+    const cell = sh.getRange(x[0], x[1], 1, 1);
+    return !cell.getDisplayValue().trim() || /^=\$?[A-Z]+\$?\d+$/.test(cell.getFormulas()[0][0]); // a copy from an earlier week is not a result
+  });
+}
+
+/** Sends one message to one phone: { ok, gone, message }. */
+function pushSend(props, sub, message, url) {
+  const keys = pushKeys(props), claim = { aud: sub.endpoint.match(/^https:\/\/[^\/]+/)[0], exp: Math.floor(Date.now() / 1000) + 43200, sub: url.split('?')[0] };
+  const note = { web_push: 8030, notification: { title: message.title, body: message.body, lang: 'en-US', dir: 'ltr', navigate: url, silent: false, app_badge: '1' } };
+  const head = [{ typ: 'JWT', alg: 'ES256' }, claim].map(x => toBase64(utf8(JSON.stringify(x)))).join('.'), jwt = head + '.' + toBase64(ecSign(keys.d, utf8(head)));
+  const res = UrlFetchApp.fetch(sub.endpoint, {
+    method: 'post', contentType: 'application/octet-stream', payload: signed(pushSeal(utf8(JSON.stringify(note)), fromBase64(sub.p256dh), fromBase64(sub.auth))), muteHttpExceptions: true,
+    headers: { Authorization: 'vapid t=' + jwt + ', k=' + keys.pub, 'Content-Encoding': 'aes128gcm', TTL: '10800', Urgency: 'high', Topic: 'ironhive' }
+  }), code = res.getResponseCode();
+  if (code >= 200 && code < 300) return { ok: true, message: '' };
+  const gone = code === 404 || code === 410;
+  if (gone) props.setProperty('PUSH_SUBS', JSON.stringify(stored(props, 'PUSH_SUBS', []).filter(s => s.endpoint !== sub.endpoint)));
+  return { ok: false, gone: gone, message: gone ? 'This phone no longer takes reminders. Turn them on again.' : 'The push service did not accept it (' + code + ' ' + String(res.getContentText()).slice(0, 120) + ')' };
+}
+/** This sheet's own key pair. It proves to the push service that a message comes from the sheet your phone signed up with. */
+function pushKeys(props) {
+  let k = stored(props, 'PUSH_KEYS', null);
+  if (!k) { const d = randomKey(); k = { d: d.toString(16), pub: toBase64(ecPoint(ecTimes(d))) }; props.setProperty('PUSH_KEYS', JSON.stringify(k)); }
+  return { d: BigInt('0x' + k.d), pub: k.pub };
+}
+
+/** What the app needs to sign a phone up. Empty when this account cannot send, so the app does not offer it. */
+function pushKey(props) { try { return pushKeys(props).pub; } catch (err) { console.log('Reminders: ' + (err && err.message || err)); return ''; } }
+
+/* The rest is the encryption that push services ask for (RFC 8291, 8188 and 8292). Apps Script has only the hashes built in. */
+function signed(b) { return b.map(x => x > 127 ? x - 256 : x); }
+function plain(b) { return b.map(x => x & 255); }
+function utf8(s) { return plain(Utilities.newBlob(s).getBytes()); }
+function toBase64(b) { return Utilities.base64EncodeWebSafe(signed(b)).replace(/=+$/, ''); }
+function fromBase64(s) { const t = String(s).replace(/=+$/, ''); return plain(Utilities.base64DecodeWebSafe(t + '==='.slice(0, (4 - t.length % 4) % 4))); }
+function hash(b) { return plain(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, signed(b))); }
+function hmac(key, b) { return plain(Utilities.computeHmacSha256Signature(signed(b), signed(key))); }
+function random32() { return hash(utf8([1, 2, 3, 4].map(() => Utilities.getUuid()).join(' '))); }
+function toBig(b) { return BigInt('0x' + (b.map(x => ('0' + x.toString(16)).slice(-2)).join('') || '0')); }
+function toBytes(n, size) { const s = n.toString(16).padStart(size * 2, '0'), out = []; for (let i = 0; i < s.length; i += 2) out.push(parseInt(s.substr(i, 2), 16)); return out; }
+
+let curve = null;
+function ec() {
+  return curve = curve || { p: BigInt('0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff'), n: BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551'), b: BigInt('0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b'),
+    g: [BigInt('0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296'), BigInt('0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5')] };
+}
+function mod(a, m) { const r = a % m; return r < 0 ? r + m : r; }
+function inverse(a, m) { let r = m, s = mod(a, m), t = BigInt(0), u = BigInt(1); while (s) { const q = r / s; [r, s] = [s, r - q * s]; [t, u] = [u, t - q * u]; } return mod(t, m); }
+function ecAdd(a, b) {
+  if (!a) return b; if (!b) return a;
+  const p = ec().p, three = BigInt(3), same = a[0] === b[0]; if (same && a[1] !== b[1]) return null;
+  const s = same ? mod((three * a[0] * a[0] - three) * inverse(BigInt(2) * a[1], p), p) : mod((b[1] - a[1]) * inverse(b[0] - a[0], p), p), x = mod(s * s - a[0] - b[0], p);
+  return [x, mod(s * (a[0] - x) - a[1], p)];
+}
+function ecTimes(k, point) { let q = point || ec().g, r = null; for (const bit of k.toString(2).split('').reverse()) { if (bit === '1') r = ecAdd(r, q); q = ecAdd(q, q); } return r; }
+function ecPoint(q) { return [4].concat(toBytes(q[0], 32), toBytes(q[1], 32)); }
+function randomKey() { for (;;) { const d = toBig(random32()); if (d > 0 && d < ec().n) return d; } }
+/** An ES256 signature. The one-time number comes from the key and the message (RFC 6979), so it never repeats by chance. */
+function ecSign(d, message) {
+  const n = ec().n, h = hash(message), z = toBig(h), seed = toBytes(d, 32).concat(toBytes(mod(z, n), 32));
+  let v = Array(32).fill(1), k = Array(32).fill(0);
+  [0, 1].forEach(i => { k = hmac(k, v.concat(i, seed)); v = hmac(k, v); });
+  for (;;) {
+    v = hmac(k, v); const t = toBig(v);
+    if (t > 0 && t < n) { const r = mod(ecTimes(t)[0], n), s = mod(inverse(t, n) * (z + r * d), n); if (r && s) return toBytes(r, 32).concat(toBytes(s, 32)); }
+    k = hmac(k, v.concat(0)); v = hmac(k, v);
+  }
+}
+/** Seals a message so that only the phone can read it. own and salt are set only when testing. */
+function pushSeal(text, phone, auth, own, salt) {
+  const q = [toBig(phone.slice(1, 33)), toBig(phone.slice(33))], c = ec();
+  if (phone[0] !== 4 || mod(q[1] * q[1] - q[0] * q[0] * q[0] + BigInt(3) * q[0] - c.b, c.p)) throw new Error('Bad phone key');
+  const d = own || randomKey(), pub = ecPoint(ecTimes(d)); salt = salt || random32().slice(0, 16);
+  const say = s => utf8(s).concat(0), key = hmac(hmac(auth, toBytes(ecTimes(d, q)[0], 32)), say('WebPush: info').concat(phone, pub, 1)), prk = hmac(salt, key);
+  const cek = hmac(prk, say('Content-Encoding: aes128gcm').concat(1)).slice(0, 16), nonce = hmac(prk, say('Content-Encoding: nonce').concat(1)).slice(0, 12);
+  return salt.concat([0, 0, 16, 0, 65], pub, gcm(cek, nonce, text.concat(2)));
+}
+/** AES-128-GCM, written out. */
+function gcm(key, iv, text) {
+  const twice = x => (x << 1 ^ (x & 128 ? 283 : 0)) & 255, box = [99]; let p = 1, q = 1;
+  do { p = p ^ twice(p); q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 255; if (q & 128) q ^= 9; box[p] = (q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4)) & 255 ^ 99; } while (p !== 1);
+  const w = key.slice(); for (let i = 16, r = 1; i < 176; i += 4) { let t = w.slice(i - 4, i); if (i % 16 === 0) { t = [box[t[1]] ^ r, box[t[2]], box[t[3]], box[t[0]]]; r = twice(r); } t.forEach((x, j) => w.push(w[i - 16 + j] ^ x)); }
+  const block = b => {
+    let s = b.map((x, i) => x ^ w[i]);
+    for (let r = 1; r <= 10; r++) {
+      const t = s.map((_, i) => box[s[(i + 4 * (i % 4)) % 16]]);
+      s = t.map((x, i) => { if (r < 10) { const c = i & 12, a = n => t[c + (i + n) % 4]; x = twice(a(0)) ^ twice(a(1)) ^ a(1) ^ a(2) ^ a(3); } return x ^ w[r * 16 + i]; });
+    }
+    return s;
+  };
+  const counter = n => block(iv.concat(toBytes(BigInt(n), 4))), out = []; for (let i = 0; i < text.length; i += 16) { const pad = counter(2 + i / 16); text.slice(i, i + 16).forEach((x, j) => out.push(x ^ pad[j])); }
+  const R = BigInt('0xe1000000000000000000000000000000'), one = BigInt(1), H = toBig(block(Array(16).fill(0))); let y = BigInt(0);
+  const mix = b => { let z = BigInt(0), v = H; const x = (y ^ toBig(b)).toString(2).padStart(128, '0'); for (let i = 0; i < 128; i++) { if (x[i] === '1') z ^= v; v = v & one ? v >> one ^ R : v >> one; } y = z; };
+  for (let i = 0; i < out.length; i += 16) { const b = out.slice(i, i + 16); mix(b.concat(Array(16 - b.length).fill(0))); }
+  mix(toBytes(BigInt(out.length * 8), 16));
+  const tag = counter(1); return out.concat(toBytes(y, 16).map((x, i) => x ^ tag[i]));
 }
 
 /** Row holding this ID, so sending the same entry twice never makes a duplicate. */

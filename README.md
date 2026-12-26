@@ -32,11 +32,13 @@ To start another program, do the same steps in the new spreadsheet, then change 
 
 For a day at home, or when a machine is taken.
 
-- **Before you start:** tap a lift on the home screen, then **Do another exercise instead** or **Skip it this time**. **Add an exercise** is at the end of the list.
+- **Swap:** tap **Swap** next to a lift, then tap the exercise you want. That is all. To undo it, tap **Swap** again. Your planned lift is at the top of the list.
+- **Skip:** tap the name of a lift, then **Skip it this time**.
+- **Add:** **Add an exercise** is at the end of the list.
 - **During the workout:** open the menu at the top right. You can swap or skip the lift you are on, stop early and keep the sets you did, or add an exercise.
 - **Afterwards:** open the day from **All days** to correct, remove or add one.
 
-Pick from the list, narrow it to exercises without machines, search it, or type a name of your own. Exercises you did before come up first, with the sets, reps and weight you used last time.
+Scroll or search the list, or narrow it to exercises without machines. If yours is not there, type its name and tap **Use**. Exercises you did before come up first and start with the sets, reps and weight from last time. For a new one, the app takes the sets and reps of the lift it replaces and asks for the weight at the first set. To change them earlier, tap the exercise's name.
 
 Your program does not change. The app leaves that lift's cell in the plan empty, and the template then keeps the same training max for the next week. What you did instead goes in the Sets tab.
 
@@ -49,9 +51,33 @@ If the app or your phone is gone, open the app again, enter the URL and key, and
 | Reps on the last set, and "Used 300 lb." notes | Your training tab |
 | Every set, with skipped, swapped and added exercises | Sets |
 | Cardio | Cardio |
-| Rest times, in seconds. You can change them here or in the app | App settings |
+| Rest times in seconds, and reminder times. You can change them here or in the app | App settings |
 
 To see the URL and key again, run `setup` in Extensions > Apps Script. Only a workout you are in the middle of, and entries waiting for a signal, are on the phone alone.
+
+## Reminders
+
+Your sheet can send notifications to your phone. No other service is involved, and it costs nothing.
+
+- **Workout today:** on a training day at 7:00 AM, with the exercises, weights, sets, the reps to beat and about how long it takes.
+- **Not done yet:** the same evening at 8:30 PM, only while lifts are still open. If you did some of them, it names the ones left.
+- **Make-up on a day off:** once, for a workout you missed that week.
+
+Nothing is sent for a workout that is done, also when you typed the results into the spreadsheet yourself, or on a day you already trained.
+
+To turn them on, open the app from your Home Screen, go to Settings and tap **Turn on reminders**. A test arrives right away. Change the times or turn one off in the same place, or in the App settings tab. They may come up to five minutes late, because the sheet looks every five minutes.
+
+An iPhone does not show pictures in the notifications of a web app. Tap one to open that workout at a glance, with every exercise moving.
+
+## During a workout
+
+A sign at the top shows that a set is running, and for how long. On a set to failure the screen gets a pulse that speeds up while you hold on. The last three seconds of a rest tick softly before the chime. An iPhone on silent plays neither.
+
+Close the app, refresh it or lose your connection, and you come back to the same set, with the same rest time left.
+
+The app asks before it does something you cannot undo, such as canceling or ending a workout early, skipping a lift you already did sets of, or taking a result out of your sheet. For everything else there is **Undo**.
+
+The line under the main button says when the app last heard from your sheet. While the app is open it looks once a minute, and it sends waiting entries by itself as soon as there is a signal. Tap the line to check right away.
 
 ## Which version you have
 
@@ -110,7 +136,7 @@ Below it are the training calendar, every main lift with its trend, strength by 
 
 ## Updating the script
 
-When `script.txt` changes, replace the code in Extensions > Apps Script and save. Run `setup` once, in case Google has to ask for a new permission. Then open Deploy > Manage deployments, edit the deployment, choose New version and click Deploy. The URL and key stay the same.
+When `script.txt` changes, replace the code in Extensions > Apps Script and save. Run `setup` and approve what Google asks, before you deploy. The version with reminders needs one more permission, to run on a timer. Then open Deploy > Manage deployments, edit the deployment, choose New version and click Deploy. The URL and key stay the same.
 
 Never share your key. To replace it, run `resetKey`, then `setup`.
 

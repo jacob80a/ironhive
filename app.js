@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-26 07:19';
+const RELEASED = '2026-12-26 08:26';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -25,10 +25,13 @@ let S = LS.get('session', null);      // the workout in progress
 if (S && S.v !== 2) S = null;         // kept by an older version of the app
 if (S) { S.own ??= {}; S.off ??= {}; }
 let prep = LS.get('prep', null);      // changes to a workout you have not started yet: { tab, week, day, off, own }
-let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times
+let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders
+let checked = LS.get('checked', 0);   // when this phone last heard from the sheet
+let alerts = LS.get('push', null);    // while this phone wants reminders: { told }, the last messages the sheet got
+let remindAt = LS.get('remind', { am: '07:00', pm: '20:30', off: 'on' }), pushKey = LS.get('pushkey', '');
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
 let refused = [];                     // entries the sheet would not take: [{ op, message }]
-let view = 'home', syncing = false, problem = '', past = [], wake = null, audio = null, ticker = 0, rang = false;
+let view = 'home', syncing = false, problem = '', past = LS.get('undo', []), wake = null, audio = null, ticker = 0, rang = false;
 let dir = 'fwd', shown = '';
 let form = LS.get('form', { kind: 'Run', effort: 'Easy' });
 
@@ -254,43 +257,60 @@ function otherwise(id) {
 
 /* ---------- talking to the sheet ---------- */
 /** An older script in the sheet does not know every kind of entry. Those wait on the phone until you paste in the new one. */
-const sendable = o => script >= 2 || o.type === 'lift' || o.type === 'cardio';
-async function sync() {
-  if (!conn || syncing) return;
-  if (conn.demo) return demoSync();
-  syncing = true; paintSync();
-  // The script takes 100 entries at a time. The ones it refused before go last, so they never hold up the others.
-  const again = o => refused.some(b => b.op === o), ready = queue.filter(sendable), sent = [...ready.filter(o => !again(o)), ...ready.filter(again)].slice(0, 100), asked = conn;
+const sendable = o => o.type === 'remind' ? script >= 3 : script >= 2 || o.type === 'lift' || o.type === 'cardio';
+const again = o => refused.some(b => b.op === o), waiting = () => queue.filter(o => sendable(o) && !again(o)).length;
+/** One question to the script. No custom headers: Apps Script only accepts "simple" cross-site requests. */
+async function ask(to, body, ctl = new AbortController()) {
+  const t = setTimeout(() => ctl.abort(), 30000);
   try {
-    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 30000);
-    let res;
-    // No custom headers: Apps Script only accepts "simple" cross-site requests.
-    try { res = await fetch(conn.url, { method: 'POST', body: JSON.stringify({ key: conn.key, tab: conn.tab, ops: sent }), signal: ctl.signal }); }
-    finally { clearTimeout(t); }
-    const text = await res.text(); let j;
+    const text = await (await fetch(to.url, { method: 'POST', body: JSON.stringify({ key: to.key, ...body }), signal: ctl.signal })).text(); let j;
     try { j = JSON.parse(text); } catch { throw { code: 'deploy' }; }
     if (!j.ok) throw { code: j.code, message: j.message };
+    return { j, text };
+  } finally { clearTimeout(t); }
+}
+/* One request at a time. Each has a number: when the phone was locked or a request hangs, a new one takes over and the old answer no longer counts.
+   Nothing is lost by that, because an entry sent twice lands in the same place. */
+let turn = 0, line = null, tried = 0, misses = 0, hushed = false, heard = '';
+/** Sends what is waiting and reads the plan. how === true is a routine check: it says nothing on screen unless something changed. */
+async function sync(how) {
+  if (!conn) return;
+  if (conn.demo) return demoSync();
+  if (syncing) { if (how !== true && hushed) { hushed = false; paintSync(); } return; }
+  const me = ++turn; line = new AbortController(); syncing = true; hushed = how === true; tried = Date.now(); paintSync();
+  // The script takes 100 entries at a time. The ones it refused before go last, so they never hold up the others.
+  const list = queue.filter(sendable), sent = [...list.filter(o => !again(o)), ...list.filter(again)].slice(0, 100), asked = conn, before = problem;
+  let same = false;
+  try {
+    const { j, text } = await ask(conn, { tab: conn.tab, ops: sent }, line);
+    if (me !== turn) return;
     refused = [...refused.filter(b => !sent.includes(b.op)), ...(j.bad || []).map(b => ({ op: sent[b.i], message: b.message }))].filter(b => queue.includes(b.op));
-    queue = queue.filter(o => !sent.includes(o) || refused.some(b => b.op === o)); LS.set('queue', queue);
+    queue = queue.filter(o => !sent.includes(o) || again(o)); LS.set('queue', queue);
     if (conn !== asked) { syncing = false; return sync(); } // you picked another tab or sheet while this was on its way
-    tabs = j.tabs || []; LS.set('tabs', tabs);
-    // With one training tab there is nothing to choose. With more, you are asked once.
-    // On a new phone, the tab you logged in last says which one is yours.
-    const newest = conn.tab ? '' : (j.log || []).reduce((a, r) => !a || r[1] > a[1] ? r : a, null)?.[0].replace(/ \S+$/, ''), mine = tabs.length === 1 ? tabs[0].name : [conn.tab, newest].find(n => tabs.some(t => t.name === n));
-    if (mine !== conn.tab) { conn = { ...conn, tab: mine }; LS.set('conn', conn); if (mine) S = S && S.tab !== mine ? null : S; }
-    // An older script does not send the log, so this phone keeps its own.
-    grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
-    garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
-    script = j.can || 1; LS.set('script', script);
-    // The sheet keeps your rest times. The first time, it gets the ones from this phone.
-    if (script >= 2 && !queue.some(o => o.type === 'rests')) {
-      if (j.rests) { rests = { ...rests, ...j.rests }; LS.set('rests', rests); }
-      else { queue = [...queue, restsOp()]; LS.set('queue', queue); }
+    problem = ''; misses = 0; checked = Date.now(); LS.set('checked', checked);
+    same = grid.length > 0 && text === heard && !sent.length && !before; heard = text; // nothing new: leave the screen alone
+    if (!same) {
+      tabs = j.tabs || []; LS.set('tabs', tabs);
+      // With one training tab there is nothing to choose. With more, you are asked once.
+      // On a new phone, the tab you logged in last says which one is yours.
+      const newest = conn.tab ? '' : (j.log || []).reduce((a, r) => !a || r[1] > a[1] ? r : a, null)?.[0].replace(/ \S+$/, ''), mine = tabs.length === 1 ? tabs[0].name : [conn.tab, newest].find(n => tabs.some(t => t.name === n));
+      if (mine !== conn.tab) { conn = { ...conn, tab: mine }; LS.set('conn', conn); if (mine) S = S && S.tab !== mine ? null : S; }
+      // An older script does not send the log, so this phone keeps its own.
+      grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
+      garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
+      script = j.can || 1; LS.set('script', script); pushKey = j.push || ''; LS.set('pushkey', pushKey);
+      // The sheet keeps your rest and reminder times. The first time, it gets the ones from this phone.
+      const settle = (op, theirs, take) => { if (!sendable(op) || queue.some(o => o.type === op.type)) return; if (theirs) take(theirs); else { queue = [...queue, op]; LS.set('queue', queue); } };
+      settle(restsOp(), j.rests, x => { rests = { ...rests, ...x }; LS.set('rests', rests); });
+      if (alerts || j.remind) settle(remindOp(), j.remind, x => { remindAt = { ...remindAt, ...x }; LS.set('remind', remindAt); });
+      syncing = false;
+      if (mine && j.tab && j.tab !== mine) return sync(); // another tab
     }
-    problem = '';
     syncing = false;
-    if (mine && j.tab && j.tab !== mine || queue.some(o => !sent.includes(o) && sendable(o) && !again(o))) return sync(); // another tab, or saved while this was on its way
+    if (queue.some(o => !sent.includes(o) && sendable(o) && !again(o))) return sync(); // saved while this was on its way
   } catch (e) {
+    if (me !== turn) return;
+    misses++;
     problem = e.code === 'key' ? 'The key does not match. Check it in Settings.'
       : e.code === 'deploy' ? 'Google did not accept the request. Check that the script is deployed with access set to Anyone.'
       : e.code === 'plan' ? e.message
@@ -298,25 +318,47 @@ async function sync() {
       : 'offline';
   }
   syncing = false;
-  loadMoves(); repaint();
-  if (!problem) askGarmin();
+  if (same || problem && problem === before) paintSync(); else { loadMoves(); repaint(); }
+  if (!problem) { askGarmin(how === true ? 9e5 : 18e4); keepAlerts(); badge(); }
+}
+/** Drops a request that hangs, usually because the phone was locked while it was on its way, and asks again. */
+function fresh() { turn++; syncing = false; line?.abort(); sync(); }
+/**
+ * The heartbeat, every five seconds while the app is on screen. It keeps the line under the button true: it sends what is waiting, tries again
+ * after a failure (sooner at first, then every two minutes), and looks once a minute whether the sheet changed. A workout is left alone.
+ */
+let date = today();
+function beat() {
+  if (document.visibilityState !== 'visible' || !conn || conn.demo) return;
+  if (date !== today()) { date = today(); if (view === 'home' || view === 'progress') draw(); } // past midnight
+  const since = Date.now() - tried;
+  if (syncing) { if (since > 35000) fresh(); }
+  else if (waiting() || problem) { if (since > Math.min(12e4, 5000 * 2 ** misses)) sync(!waiting()); }
+  else if (since > 6e4 && view !== 'session') sync(true);
+  paintSync();
+}
+/** Back on screen, or back online. */
+function awake() {
+  if (document.visibilityState !== 'visible') return;
+  if (view === 'session' && S) { hold(); draw(); } else if (view === 'home') { date = today(); draw(); } // it may be another day by now
+  misses = 0; if (syncing && Date.now() - tried > 4000) fresh(); else if (!syncing && Date.now() - tried > 2000 || problem) sync();
 }
 /** Has the sheet collect new cardio from Garmin. It has a request of its own, so lifts never wait for it. */
 let asking = 0;
-async function askGarmin() {
-  if (!garmin || Date.now() - asking < 18e4) return;
+async function askGarmin(gap = 18e4) {
+  if (!garmin || Date.now() - asking < gap) return;
   asking = Date.now(); const asked = conn;
   try {
-    const j = JSON.parse(await (await fetch(conn.url, { method: 'POST', body: JSON.stringify({ key: conn.key, garmin: true }) })).text());
-    if (!j.ok || !j.garmin || conn !== asked && conn?.url !== asked.url) return;
+    const { j } = await ask(conn, { garmin: true });
+    if (!j.garmin || conn !== asked && conn?.url !== asked.url) return;
     garmin = j.garmin.error === 'off' ? null : { on: true, at: Date.now(), message: j.garmin.message || '' }; LS.set('garmin', garmin);
     cardio = j.cardio; LS.set('cardio', cardio);
     if (view === 'home' || view === 'progress' || view === 'settings' && !document.activeElement?.matches('input')) draw();
   } catch { asking = Date.now() - 12e4; /* no signal: ask again in a minute */ }
 }
-const restsOp = () => ({ type: 'rests', name: 'Rest times', rests: { ...rests } });
+const restsOp = () => ({ type: 'rests', name: 'Rest times', rests: { ...rests } }), remindOp = () => ({ type: 'remind', name: 'Reminder times', remind: { ...remindAt } });
 const garminText = () => !garmin ? '' : garmin.message || 'Cardio from your Garmin is added when you open the app.';
-const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress') draw(); else paintSync(); };
+const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress' || view === 'today') draw(); else paintSync(); };
 /** Sample plan and six weeks of made-up training up to yesterday, for people who have not connected a spreadsheet. Nothing leaves the phone. */
 function demoStart() {
   const G = Array.from({ length: 49 }, () => Array(148).fill('')), over = [1, 2, 0, 3, -1, 2], WEEKS = 21, TRAIN = [0, 1, 3, 4];
@@ -362,13 +404,30 @@ function demoSync() {
   loadMoves(); repaint();
 }
 function save(op) {
-  const mine = o => LOGGED.has(op.type) ? LOGGED.has(o.type) && o.row === op.row && o.week === op.week && o.tab === op.tab : op.type === 'rests' && o.type === 'rests', held = queue.find(mine);
+  const mine = o => LOGGED.has(op.type) ? LOGGED.has(o.type) && o.row === op.row && o.week === op.week && o.tab === op.tab : (op.type === 'rests' || op.type === 'remind') && o.type === op.type, held = queue.find(mine);
   if (held && op.fix) op = { ...op, at: held.at, fix: held.fix }; // corrected before it ever reached the sheet
   queue = queue.filter(o => !mine(o));
   queue.push(op); LS.set('queue', queue); sync();
 }
-const syncText = () => conn?.demo ? 'Demo. Nothing is saved to a sheet.' : syncing ? 'Saving to your sheet' : script === 1 && queue.some(o => !sendable(o)) ? `${queue.filter(o => !sendable(o)).length} saved here. Your sheet needs the new script.` : queue.length > refused.length ? `${queue.length} saved on this phone, waiting for signal` : problem === 'offline' ? 'Offline. Your plan is ready to go.' : problem ? '' : 'Up to date with your sheet';
-function paintSync() { const e = document.getElementById('sync'); if (e) e.textContent = syncText(); }
+/** How long ago, in words: just now, 2 min ago, at 7:42 AM. */
+function ago(t) {
+  const m = Math.floor((Date.now() - t) / 6e4), d = new Date(t), at = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : iso(d) === today() ? `at ${at}` : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} at ${at}`;
+}
+/** The line under the button, as [state, words]. It never claims more than the last answer from the sheet. */
+function syncState() {
+  const n = queue.length - refused.length, old = script < 3 ? queue.filter(o => !sendable(o)).length : 0;
+  if (conn?.demo) return ['demo', 'Demo. Nothing is saved to a sheet.'];
+  if (syncing && !hushed) return ['busy', waiting() ? `Saving ${some(waiting(), 'entry', 'entries')} to your sheet` : 'Checking your sheet'];
+  if (old) return ['wait', `${old} saved here. Your sheet needs the new script.`];
+  if (n > 0) return ['wait', `${n} saved on this phone, waiting for signal`];
+  if (refused.length) return ['off', `${some(refused.length, 'entry', 'entries')} not saved to your sheet`];
+  if (problem === 'offline') return ['off', checked ? `No connection. Last checked ${ago(checked)}` : 'Offline. Your plan is ready to go.'];
+  if (problem) return ['off', 'Tap to try again'];
+  return checked ? ['ok', `Up to date with your sheet, ${ago(checked)}`] : ['wait', 'Not checked yet'];
+}
+function syncLine() { const [state, words] = syncState(); return h('button', { class: 'sync', id: 'sync', 'data-state': state, tap: () => { misses = 0; sync(); } }, words); }
+function paintSync() { const e = document.getElementById('sync'); if (!e) return; const [state, words] = syncState(); if (e.dataset.state !== state) e.dataset.state = state; if (e.textContent !== words) e.textContent = words; }
 
 /* ---------- session engine ---------- */
 function start(week, day) {
@@ -381,16 +440,16 @@ function start(week, day) {
   unlockAudio(); keep(); view = 'session'; draw();
 }
 /** Sets out the weight and reps for one exercise of this workout. */
-function ready(key) { const o = S.own[key], L = o || lift(key, S.week); S.wt[key] = o ? o.weight || 0 : L.weight; S.norm[key] = o ? o.reps : L.norm; S.reps[key] = []; }
+function ready(key) { const o = S.own[key], L = o || lift(key, S.week); S.wt[key] = o ? o.weight ?? null : L.weight; S.norm[key] = o ? o.reps : L.norm; S.reps[key] = []; }
 /** Anything the sheet refused, with a way to let it go. */
-const warning = () => refused.length ? h('div', { class: 'warn', role: 'alert' }, `The sheet did not take ${refused[0].op.name || refused[0].op.kind}. ${refused[0].message}.`, h('button', { class: 'link', tap: () => { const o = refused[0].op; refused = refused.filter(b => b.op !== o); queue = queue.filter(q => q !== o); LS.set('queue', queue); draw(); } }, 'Discard this entry'))
+const warning = () => refused.length ? h('div', { class: 'warn', role: 'alert' }, `The sheet did not take ${refused[0].op.name || refused[0].op.kind}. ${refused[0].message}.`, h('button', { class: 'link', tap: () => { const o = refused[0].op; really('Discard this entry?', `${o.name || o.kind} never reached your sheet, so this cannot be undone.`, 'Discard it', () => { refused = refused.filter(b => b.op !== o); queue = queue.filter(q => q !== o); LS.set('queue', queue); draw(); }, 'Keep it'); } }, 'Discard this entry'))
   : problem && problem !== 'offline' ? h('p', { class: 'warn', role: 'alert' }, problem) : null;
-const keep = () => LS.set('session', S);
+const keep = () => { LS.set('session', S); if (!past.length) LS.set('undo', past); };
 /** One exercise of this workout: a lift from the plan, or one of your own in its place or on top of it. */
 function item(key) {
   const o = S.own[key]; if (!o) return lift(key, S.week);
-  const weight = S.wt[key] || null;
-  return { row: key, name: o.name, own: true, instead: o.instead || '', big: !!o.big, kind: 'own', rows: 1, main: false, side: true, tm: false, planned: null, weight, body: !weight, norm: S.norm[key], target: null, aim: null, lo: o.sets, hi: o.sets, got: { own: S.reps[key] || [] }, done: false, easy: false };
+  const weight = S.wt[key] || null, body = S.wt[key] === 0;
+  return { row: key, name: o.name, own: true, instead: o.instead || '', big: !!o.big, kind: 'own', rows: 1, main: false, side: true, tm: false, planned: null, weight, body, norm: S.norm[key], target: null, aim: null, lo: o.sets, hi: o.sets, got: { own: S.reps[key] || [] }, done: false, easy: false };
 }
 const cur = () => item(S.order[S.at]);
 function warmups(L) {
@@ -411,8 +470,8 @@ function stepOf(i, step) {
   return { L, kind, n: n + 1, of, last, weight: nth(S.wt[L.row], n), reps: kind === 'out' ? L.target : kind === 'fail' ? Math.max(0, (L.target ?? 0) - S.reps[L.row].reduce((a, b) => a + b, 0)) : nth(S.norm[L.row], n) };
 }
 const now = () => stepOf(S.at, S.step);
-function remember() { past.push(JSON.stringify(S)); if (past.length > 40) past.shift(); }
-function back() { if (past.length) { const off = S.off; S = JSON.parse(past.pop()); for (const k in off) if (!S.off[k]) unskip(+k, off[k], S); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
+function remember() { past.push(JSON.stringify(S)); if (past.length > 40) past.shift(); LS.set('undo', past.slice(-15)); }
+function back() { if (past.length) { const off = S.off; S = JSON.parse(past.pop()); LS.set('undo', past.slice(-15)); for (const k in off) if (!S.off[k]) unskip(+k, off[k], S); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
 function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name) ? rests.main : p.L.main || p.L.big ? rests.aux : rests.acc; }
 function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; }
 function doneSet(reps, stop) {
@@ -448,7 +507,7 @@ function finishLift(p, left) {
   rest(restFor(p), v); keep(); draw();
 }
 function finish() { setTimeout(() => sparks(140), 200); S.phase = 'end'; S.ended = Date.now(); keep(); view = 'done'; draw(); }
-function closeSession() { S = null; past = []; LS.set('session', null); view = 'home'; release(); draw(); sync(); }
+function closeSession() { S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; release(); draw(); sync(); }
 
 /* ---------- phone behaviour: screen stays on, timer chimes ---------- */
 async function hold() { try { if (!wake && navigator.wakeLock && document.visibilityState === 'visible') { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); } } catch { /* not supported */ } }
@@ -458,6 +517,10 @@ function unlockAudio() {
     if (navigator.audioSession) navigator.audioSession.type = 'ambient'; // mixes with music instead of stopping it
     audio ??= new (window.AudioContext || window.webkitAudioContext)(); if (audio.state !== 'running') audio.resume();
   } catch { /* silent */ }
+}
+/** A soft tick for each of the last three seconds of a rest, much quieter than the chime that follows. */
+function beep() {
+  try { const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime; o.type = 'sine'; o.frequency.value = 660; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.12, t + .012); g.gain.exponentialRampToValueAtTime(.0001, t + .11); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .13); } catch { /* silent */ }
 }
 function chime() {
   try { [0, .18, .36].forEach((d, i) => { const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + d; o.frequency.value = i === 2 ? 1175 : 880; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.4, t + .02); g.gain.exponentialRampToValueAtTime(.0001, t + .16); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .18); }); } catch { /* silent */ }
@@ -623,7 +686,7 @@ const unskip = (row, name, { tab, week, day }) => save({ type: 'drop', tab, week
 function newKey(w, d, own) { let n = 1; while (own[`d${d}-${n}`] || logNow().some(r => r[0] === logId(tab(), w, `d${d}-${n}`))) n++; return `d${d}-${n}`; }
 /** Everything there is to do on one day, as it stands: [{ key, name, say, was, state, L }]. state is done, off or empty. */
 function agenda(w, d, { own = {}, off = {} } = {}) {
-  const amount = o => o.weight ? `${o.weight} ${each(o.name)}` : 'Body weight', did = r => ({ name: r[4], say: r[6] === SKIPPED ? SKIPPED : setsText(r[5], repsOf(r)), state: r[6] === SKIPPED ? 'off' : 'done', r });
+  const amount = o => o.weight ? `${o.weight} ${each(o.name)}` : o.weight === 0 ? 'Body weight' : 'Pick a weight', did = r => ({ name: r[4], say: r[6] === SKIPPED ? SKIPPED : setsText(r[5], repsOf(r)), state: r[6] === SKIPPED ? 'off' : 'done', r });
   const list = dayLifts(d).map(x => {
     const L = lift(x.row, w), base = { key: x.row, L, was: '' };
     if (L.done) return { ...base, name: L.name, say: tally(L), state: 'done' };
@@ -650,23 +713,28 @@ const CATALOG = [...[...new Set(MOVES.map(m => m[1]))].map(m => ({ name: pretty(
   ...['Dumbbell lunge', 'Dumbbell reverse lunge', 'Dumbbell split squat', 'Dumbbell step-up', 'Dumbbell squat', 'Body weight squat'].map(name => ({ name, part: 'Legs', gym: false }))].sort((a, b) => kin(a.name) - kin(b.name));
 /** The last time you did an exercise, whatever it was for: its log line, or undefined. */
 const lastDone = name => logNow().filter(r => r[6] !== SKIPPED && plainName(r[4]) === plainName(name)).sort((a, b) => b[1] - a[1])[0];
-/** Choose an exercise from the list, or type any other. was: the lift it replaces, if there is one. */
-function choose(was, cb) {
-  const find = h('input', { id: 'find', type: 'search', placeholder: 'Search, or type your own', autocomplete: 'off', 'aria-label': 'Search exercises' }), list = h('div', { class: 'picks' }), first = was && moveOf(was) ? partOf(moveOf(was)) : '';
+/** Done with nothing but yourself, unless you say otherwise. */
+const BODY = /push-?up|pull-?up|chin-?up|\bdips?$|plank|sit-?up|crunch|leg raise|knee raise|burpee|nordic|body ?weight|hyperextension|back extension|mountain climber|hollow|v-?up|bird dog|dead bug|superman/i;
+/** Choose an exercise: one tap on the list, or type a name of your own. was: the lift it replaces, if there is one. back: puts that lift back. */
+function choose(was, cb, back) {
+  const find = h('input', { id: 'find', type: 'search', placeholder: 'Search, or type your own', autocomplete: 'off', enterkeyhint: 'done', 'aria-label': 'Search exercises, or type your own' }), mine = h('div', { class: 'mine' }), list = h('div', { class: 'picks' }), first = was && moveOf(was) ? partOf(moveOf(was)) : '';
   const parts = [first, ...PARTS.map(p => p[0]).filter(n => n !== first)].filter(Boolean), done = new Map();
   logNow().filter(r => (r[7] || isExtra(r[0])) && r[6] !== SKIPPED).sort((a, b) => (b[7] === was) - (a[7] === was) || b[1] - a[1]).forEach(r => { if (!done.has(plainName(r[4]))) done.set(plainName(r[4]), { name: r[4] }); });
-  const row = x => { const r = lastDone(x.name); return h('button', { class: 'opt', tap: () => cb(x.name) }, h('span', {}, x.name), r ? h('span', {}, r[5] === 'BW' ? 'Body weight' : `${r[5]} ${each(x.name)}`) : null); };
+  const take = name => { shut(); cb(name); };
+  const row = x => { const r = lastDone(x.name); return h('button', { class: 'opt', tap: () => take(x.name) }, h('span', {}, x.name), r ? h('span', {}, r[5] === 'BW' ? 'Body weight' : `${r[5]} ${each(x.name)}`) : null); };
   const paint = () => {
-    const q = plainName(find.value), hit = x => plainName(x.name) !== plainName(was) && q.split(' ').every(t => plainName(x.name).includes(t)), used = [...done.values()].filter(hit).slice(0, 6), names = new Set(used.map(x => plainName(x.name))), out = [];
-    const own = find.value.trim().replace(/\s+/g, ' ').slice(0, 40);
+    const q = plainName(find.value), hit = x => plainName(x.name) !== plainName(was) && q.split(' ').every(t => plainName(x.name).includes(t)), used = [...done.values()].filter(hit).slice(0, q ? 99 : 6), names = new Set(used.map(x => plainName(x.name))), out = [];
+    const own = find.value.trim().replace(/\s+/g, ' ').slice(0, 40), same = [...CATALOG, ...done.values()].some(x => plainName(x.name) === q);
+    if (back && !q) out.push(h('button', { class: 'opt plan', tap: () => { shut(); back(); } }, h('span', {}, was), h('span', {}, 'Back to your plan')));
     if (used.length) out.push(h('h3', {}, 'You did these before'), ...used.map(row));
     parts.forEach(p => { const L = CATALOG.filter(x => x.part === p && !(form.home && x.gym) && hit(x) && !names.has(plainName(x.name))).sort((a, b) => (kin(b.name) === kin(was)) - (kin(a.name) === kin(was))); if (L.length) out.push(h('h3', {}, p), ...L.map(row)); });
-    if (own && ![...CATALOG, ...done.values()].some(x => plainName(x.name) === q)) out[out.length ? 'push' : 'unshift'](h('button', { class: 'opt', tap: () => cb(own[0].toUpperCase() + own.slice(1)) }, h('span', {}, `Use \u201c${own}\u201d`)));
+    // Your own exercise has a fixed place under the search field, so the keyboard never covers it.
+    mine.replaceChildren(...own && !same ? [h('button', { class: 'opt', tap: () => take(own[0].toUpperCase() + own.slice(1)) }, h('span', {}, `Use \u201c${own}\u201d`), h('span', {}, 'My own'))] : []);
     list.replaceChildren(...out); list.scrollTop = 0;
   };
   const seg = ['All exercises', 'No machines'].map((t, i) => h('button', { 'aria-pressed': String(!!form.home === !!i), tap: () => { form.home = !!i; LS.set('form', form); seg.forEach((b, k) => b.setAttribute('aria-pressed', String(k === i))); paint(); } }, t));
-  find.addEventListener('input', paint); paint();
-  openSheet(was ? `Instead of ${was}` : 'Add an exercise', find, h('div', { class: 'seg', style: 'margin:10px 0 4px' }, seg), list, h('button', { class: 'link', tap: shut }, 'Cancel'));
+  find.addEventListener('input', paint); find.addEventListener('keydown', e => { if (e.key === 'Enter') find.blur(); }); paint(); // the keyboard goes away and the list stays
+  openSheet(was ? `Instead of ${was}` : 'Add an exercise', find, mine, h('div', { class: 'seg', style: 'margin:10px 0 4px' }, seg), list, h('button', { class: 'link', tap: shut }, 'Cancel'));
   sheetEl.firstChild.classList.add('tall');
 }
 /** Sets, reps and weight on one sheet. Filled in from the last time you did it. */
@@ -678,35 +746,47 @@ function amounts(name, start, cta, cb, ...more) {
   };
   openSheet(name, start.done ? null : figure(name, 'some'), row('sets', 'Sets', 1, 1, 20), row('reps', 'Reps', 1, 1, 200), row('weight', `Weight, ${each(name)}`, 5, 0, 2000), h('button', { class: 'big', tap: () => { shut(); cb(v); } }, cta), ...more);
 }
-/** Picks an exercise and how much of it, then hands over { name, sets, reps, weight, instead, big }. */
-function another(was, sets, cta, cb, big) {
+/**
+ * Picks an exercise, then hands over { name, sets, reps, weight, instead, big }. That is one tap: sets, reps and weight come from the last time you did it,
+ * else the sets and reps from the lift it replaces. A weight nobody knows yet is asked for at the first set. ask: also show how much, for something you already did.
+ */
+function another(was, L, cb, { back, ask } = {}) {
   choose(was, name => {
-    const r = lastDone(name), reps = r ? repsOf(r) : [];
-    amounts(name, { sets: r?.[7] || r && isExtra(r[0]) ? reps.length : sets, reps: reps[0] || 10, weight: r && r[5] !== 'BW' ? num(r[5]) ?? 0 : 0 }, cta, v => cb({ name, ...v, instead: was || '', big: !!big }), h('button', { class: 'link', tap: () => another(was, sets, cta, cb, big) }, 'Pick another'));
-  });
+    const r = lastDone(name), reps = r ? repsOf(r) : [], norm = [L?.norm].flat().find(x => typeof x === 'number');
+    const v = { sets: r?.[7] || r && isExtra(r[0]) ? reps.length : L?.lo || 3, reps: reps[0] || norm || 10, weight: r ? r[5] === 'BW' ? 0 : num(r[5]) ?? null : BODY.test(name) ? 0 : null }, give = v => cb({ name, ...v, instead: was || '', big: !!(L?.main || L?.big) });
+    if (ask) amounts(name, { ...v, weight: v.weight ?? 0 }, 'Save', give, h('button', { class: 'link', tap: () => another(was, L, cb, { back, ask }) }, 'Pick another')); else give(v);
+  }, back);
 }
+let flash = ''; // the line that just changed lights up once
+/** Swap, straight from the line on the home screen or the briefing. */
+function swapLift(x, w, d) {
+  const P = prepFor(w, d), was = x.L?.name || '', put = o => { delete P.off[x.key]; if (o) P.own[x.key] = o; else delete P.own[x.key]; setPrep(P); flash = String(x.key); draw(); };
+  another(was, x.L || P.own[x.key], put, { back: was && P.own[x.key] ? () => put(null) : null });
+}
+const swapButton = (x, w, d) => h('button', { class: 'swap', 'aria-label': `Swap ${x.name}`, tap: () => swapLift(x, w, d) }, 'Swap');
 /** What you can do with one lift before the workout starts. */
 function liftSheet(x, w, d) {
   const P = prepFor(w, d), change = f => () => { shut(); f(P); setPrep(P); draw(); }, was = x.L?.name || '', opts = [], opt = (t, f) => opts.push(h('button', { class: 'opt', tap: f }, t));
-  const swap = () => another(was, x.L.lo, 'Swap it in', o => { delete P.off[x.key]; P.own[x.key] = o; setPrep(P); draw(); }, x.L.main);
+  const o = P.own[x.key], much = () => amounts(o.name, { sets: o.sets, reps: o.reps, weight: o.weight ?? 0 }, 'Save', v => { P.own[x.key] = { ...o, ...v }; setPrep(P); flash = String(x.key); draw(); });
   if (x.r) { // already in the sheet
     if (x.state === 'off') opt(`Do ${was} after all`, () => { shut(); unskip(x.key, was, P); draw(); });
     else return fixOther(x, w, d, draw);
-  } else if (isAdded(x.key)) opt('Remove it', change(() => { delete P.own[x.key]; }));
+  } else if (isAdded(x.key)) { opt('Change sets, reps or weight', much); opt('Remove it', change(() => { delete P.own[x.key]; })); }
   else if (!x.state || P.off[x.key]) {
     if (P.off[x.key] || P.own[x.key]) opt(`Do ${was} after all`, change(() => { delete P.off[x.key]; delete P.own[x.key]; }));
-    opt('Do another exercise instead', swap);
+    if (o) opt('Change sets, reps or weight', much);
+    opt('Swap for another exercise', () => swapLift(x, w, d));
     if (!P.off[x.key]) opt('Skip it this time', change(() => { delete P.own[x.key]; P.off[x.key] = was; }));
   }
   if (!opts.length) return showMove(x.name);
   openSheet(x.name, figure(x.name, 'some'), ...opts, moveOf(x.name) ? h('p', { class: 'mute by' }, 'Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.') : null, h('button', { class: 'big', tap: shut }, 'Got it'));
 }
-function addTo(w, d) { another('', 3, 'Add it', o => { const P = prepFor(w, d); P.own[newKey(w, d, P.own)] = o; setPrep(P); draw(); }); }
+function addTo(w, d) { another('', null, o => { const P = prepFor(w, d), key = newKey(w, d, P.own); P.own[key] = o; setPrep(P); flash = key; draw(); }); }
 /** The same choices during a workout. */
-function swapNow() { const L = cur(), was = L.own ? L.instead : L.name; another(was, L.lo, 'Swap it in', o => { remember(); S.own = { ...S.own, [L.row]: o }; ready(L.row); S.step = 0; S.phase = 'set'; keep(); draw(); }, L.main || L.big); }
+function swapNow() { const L = cur(), was = L.own ? L.instead : L.name; another(was, L, o => { remember(); S.own = { ...S.own, [L.row]: o }; ready(L.row); S.step = 0; S.phase = 'set'; keep(); draw(); }, { back: L.instead ? planNow : null }); }
 function planNow() { remember(); const key = cur().row; S.own = { ...S.own }; delete S.own[key]; ready(key); S.step = 0; S.phase = 'set'; keep(); draw(); }
 function addNow() {
-  another('', 3, 'Add it', o => {
+  another('', null, o => {
     remember(); const key = newKey(S.week, S.day, S.own); S.own = { ...S.own, [key]: o }; S.order.push(key); S.all++; ready(key);
     if (S.phase === 'end') { S.phase = 'set'; S.step = 0; S.at = S.order.length - 1; view = 'session'; }
     keep(); draw();
@@ -725,7 +805,7 @@ function fixOther(x, w, d, then) {
   const r = x.r, old = repsOf(r), was = x.was, base = { tab: tab(), week: w, day: d, row: x.key };
   amounts(r[4], { sets: old.length, reps: old[0] ?? 10, weight: r[5] === 'BW' ? 0 : num(r[5]) ?? 0, done: true }, 'Save', v => {
     save({ ...base, type: 'own', name: r[4], instead: was, body: !v.weight, weight: v.weight, sets: v.sets === old.length && v.reps === old[0] ? old : Array(v.sets).fill(v.reps), at: r[1], fix: true }); then();
-  }, h('button', { class: 'link', tap: () => { shut(); unskip(x.key, r[4], base); then(); } }, was ? `Take it out. ${was} is still to do` : 'Take it out'));
+  }, h('button', { class: 'link', tap: () => really(`Take out ${r[4]}?`, 'Its line in the Sets tab of your spreadsheet will be deleted.', 'Take it out', () => { unskip(x.key, r[4], base); then(); }, 'Keep it') }, was ? `Take it out. ${was} is still to do` : 'Take it out'));
 }
 
 /* ---------- pieces ---------- */
@@ -734,22 +814,54 @@ function plateText(w) {
   const c = new Map(); platesFor(w).forEach(p => c.set(p[0], (c.get(p[0]) || 0) + 1));
   return c.size ? [...c].map(([k, n]) => n > 1 ? `${n} \u00d7 ${k}` : k).join(' + ') + ' per side' : 'Just the bar';
 }
+/** Writes the weight on a plate. Light plates get dark figures. */
+function stamp(svg, p, x, y, size) { const t = s$('text', { x, y, 'font-size': size, 'text-anchor': 'middle', 'dominant-baseline': 'central', class: 'n', fill: p[0] === 10 || p[0] === 2.5 ? '#15110f' : '#fff' }); t.textContent = p[0]; svg.append(t); }
+const drawing = (svg, x, y, width, height, fill, rx = 2) => svg.append(s$('rect', { x, y, width, height, rx, fill }));
 function barbell(name, w) {
   if (!BARBELL.test(name) || w == null || w < 45) return null;
-  const ps = platesFor(w), width = ps.reduce((a, p) => a + p[3] + 2, 0), v = s$('svg', { viewBox: '0 0 300 110', 'aria-hidden': 'true' });
-  const R = (x, y, ww, hh, f, r = 2) => v.append(s$('rect', { x, y, width: ww, height: hh, rx: r, fill: f }));
+  const ps = platesFor(w), width = ps.reduce((a, p) => a + p[3] + 2, 0), v = s$('svg', { viewBox: '0 0 300 110', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
   const x0 = Math.round(120 - width / 2);
   R(0, 51, x0, 8, '#8f8883'); R(x0 - 10, 43, 10, 24, '#b7b0ab'); R(x0, 47, 300 - x0 - 20, 16, '#cfc9c4', 3);
   let x = x0 + 2;
   for (const p of ps) { R(x, 55 - p[2] / 2, p[3], p[2], p[1], 3); R(x + 2, 55 - p[2] / 2 + 5, 2, p[2] - 10, '#ffffff66', 1); x += p[3] + 2; }
   return h('div', { class: 'bar' }, v, h('p', {}, plateText(w)));
 }
+/** The next bar to load, small enough for the rest screen: one end of it, heaviest plate first, with the weight on every plate. */
+function loadBar(name, w) {
+  if (!BARBELL.test(name) || w == null || w < 45) return null;
+  const ps = platesFor(w), tall = { 45: 60, 25: 52, 10: 44, 5: 38, 2.5: 32 }, W = Math.max(250, 28 + ps.length * 29 + 34), v = s$('svg', { viewBox: `0 0 ${W} 60`, preserveAspectRatio: 'xMinYMid meet', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
+  R(-80, 26, 100, 8, '#8f8883'); R(16, 19, 8, 22, '#b7b0ab'); R(24, 23, W - 26, 14, '#cfc9c4', 3);
+  ps.forEach((p, i) => { const x = 28 + i * 29, H = tall[p[0]]; R(x, 30 - H / 2, 27, H, p[1], 4); R(x + 2.5, 34 - H / 2, 1.5, H - 8, '#ffffff66', 1); stamp(v, p, x + 14.5, 30.5, p[0] === 2.5 ? 15 : 18); });
+  return h('div', { class: 'load', role: 'img', 'aria-label': `Load ${plateText(w)}` }, v, h('span', {}, ps.length ? 'each side' : 'just the bar'));
+}
+/** When the set on screen began. Kept with the workout, so it goes on counting after the app was closed. */
+function begun() { const id = [S.order[S.at], S.step].join(); if (S.live?.id !== id) { S.live = { id, at: Date.now() }; keep(); } return S.live; }
+/** A set to failure: nothing is held back. */
+const allOut = p => p.kind === 'out' || p.kind === 'fail';
+/** The sign that you are lifting right now. The time runs until you tap the button; after fifteen minutes it no longer means anything. */
+function liveSign(p) {
+  const at = begun().at, time = h('b', {}), hard = allOut(p); let pace = 0;
+  const run = () => {
+    const s = Math.max(0, Math.floor((Date.now() - at) / 1000)), t = s < 900 ? clock(s) : ''; if (time.textContent !== t) time.textContent = t;
+    // The pulse climbs from 120 to 168 beats a minute over the first 40 seconds, just under the three flashes a second that are safe for everyone. Everything that beats gets the new pace at once, so it stays together.
+    const want = hard ? 1 + Math.min(8, Math.floor(s / 5)) / 20 : 0;
+    if (want && want !== pace && document.getAnimations) { const list = document.getAnimations().filter(a => /^pulse/.test(a.animationName)); if (list.length) { list.forEach(a => { if (!pace) a.currentTime = 0; a.updatePlaybackRate(want); }); pace = want; } }
+  };
+  run(); ticker = setInterval(run, 250);
+  return h('p', { class: 'live' + (p.kind === 'warm' ? ' warm' : hard ? ' hard' : '') }, h('i', { 'aria-hidden': 'true' }), h('span', {}, p.kind === 'warm' ? 'Warming up' : hard ? 'All out' : 'Lifting now'), time);
+}
+/** A heart monitor behind the numbers of a set to failure. Four heartbeats wide; the bright point crosses it in the time of four beats. */
+function heartLine() {
+  const v = s$('svg', { class: 'pulse', viewBox: '0 0 400 160', 'aria-hidden': 'true' }), one = 'h26 q6 -16 12 0 h10 l5 9 l9 -77 l10 128 l8 -60 h7 q6 -22 13 0', D = 'M-50 80' + ` ${one}`.repeat(5);
+  for (const c of ['rest', 'glow', 'tail', 'head']) v.append(s$('path', { d: D, class: c, pathLength: 500, fill: 'none', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+  return v;
+}
 const setName = p => p.kind === 'warm' ? `Warm-up ${p.n} of ${p.of}` : p.kind === 'out' ? 'Last set, all out' : p.kind === 'open' ? `Set ${p.n}, goal ${goalText(p.L)}` : `Set ${p.n} of ${p.of}`;
 /** Shrinks text that would not fit at full size. */
 const fit = (t, most) => String(t).length > most ? h('small', { class: 'long' }, String(t)) : String(t);
 function topBar() {
   const doneBefore = S.all - S.order.length, bars = h('div', { class: 'bars', role: 'img', 'aria-label': `Lift ${Math.min(S.at + 1 + doneBefore, S.all)} of ${S.all}` });
-  S.order.forEach((r, i) => { const p = i === S.at ? now() : null, w = i < S.at ? 100 : p ? Math.min(100, Math.round(S.step / (warmups(p.L).length + (p.kind === 'warm' ? p.L.hi : p.of)) * 100)) : 0; bars.append(h('i', {}, h('b', { style: `width:${w}%` }))); });
+  S.order.forEach((r, i) => { const p = i === S.at ? now() : null, w = i < S.at ? 100 : p ? Math.min(100, Math.round(S.step / (warmups(p.L).length + (p.kind === 'warm' ? p.L.hi : p.of)) * 100)) : 0; bars.append(h('i', { class: p && S.phase !== 'rest' ? 'on' : null }, h('b', { style: `width:${w}%` }))); });
   return h('div', { class: 'top' }, bars, h('button', { class: 'x', 'aria-label': 'Workout menu', tap: menu }, '\u2261'));
 }
 
@@ -757,8 +869,8 @@ function topBar() {
 function draw() {
   clearInterval(ticker);
   if (S && S.phase === 'rest' && Date.now() >= S.until) { S.phase = 'set'; keep(); }
-  const f = !conn ? connect : view === 'session' && S ? session : view === 'done' && S ? done : view === 'cardio' ? cardioView : view === 'progress' ? progress : view === 'settings' ? connect : home;
-  const el = f(), p = f === session ? now() : null, out = p && S.phase === 'set' && p.kind === 'out';
+  const f = !conn ? connect : view === 'session' && S ? session : view === 'done' && S ? done : view === 'cardio' ? cardioView : view === 'progress' ? progress : view === 'today' ? briefing : view === 'settings' ? connect : home;
+  const el = f(), p = f === session ? now() : null, out = p && S.phase === 'set' && allOut(p);
   // Animate only when this is a different screen, not when the same one refreshes.
   const id = f === session ? [S.week, S.day, S.phase, S.order[S.at], S.step].join() : f.name + (conn ? '' : 'first') + (grid.length ? 1 : 0);
   const same = id === shown, tops = same ? [...app.querySelectorAll('.scroll,.col')].map(e => e.scrollTop) : [], focus = same && document.activeElement?.id;
@@ -768,6 +880,7 @@ function draw() {
   app.replaceChildren(el);
   if (same) el.querySelectorAll('.scroll,.col').forEach((e, i) => { if (tops[i]) e.scrollTop = tops[i]; });
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+  flash = '';
   if (f === session) hold();
 }
 
@@ -802,8 +915,9 @@ function hive(week) {
 }
 /** An untouched template has a tab for each number of days a week, so the app asks once which one you train from. */
 const tabName = t => /^\dx$/i.test(t.name) ? `${t.days} days a week` : t.name;
-function chooseTab(name) {
+function chooseTab(name, yes) {
   shut(); if (name === conn.tab) return draw();
+  if (S && S.phase !== 'end' && !yes) return really('Switch plans?', 'You are in the middle of a workout. Sets that are not saved yet will be lost.', 'Switch', () => chooseTab(name, true), 'Stay here');
   conn = { ...conn, tab: name }; LS.set('conn', conn); S = null; past = []; want = null; LS.set('session', null); grid = []; LS.set('grid', grid); month = 0; view = 'home'; draw(); sync();
 }
 const tabList = () => tabs.map(t => h('button', { class: 'opt', tap: () => chooseTab(t.name) }, h('span', {}, tabName(t)), h('span', {}, t.name === conn.tab ? 'In use' : tabName(t) === t.name ? some(t.days, 'day') + ' a week' : t.name + ' tab')));
@@ -818,12 +932,12 @@ function home() {
   return h('div', { class: 'scr home split' },
     h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' },
       h('div', { class: 'lead' }, hive(w), h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${W}${deload(w) ? ', deload' : ''}`),
-        h('h1', { class: 'wear' }, `Day ${d}`), up && h('button', { class: 'when', id: 'when', tap: whichDay }, h('span', {}, whenText(up)), h('u', {}, 'Change'))),
-      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : '' }, live && !moveOf(x.name) ? h('span', {}, called(x)) : h('button', { class: 'see', 'aria-label': live ? `${x.name}, how to` : `${x.name}, how to, swap or skip`, tap: () => live ? showMove(x.name) : liftSheet(x, w, d) }, called(x)), h('span', {}, x.say))),
+        h('h1', { class: 'wear' }, `Day ${d}`), live && h('p', { class: 'live', style: 'margin:10px 0 0' }, h('i', { 'aria-hidden': 'true' }), h('span', {}, 'Workout in progress'), h('b', {}, `${Math.max(1, Math.round((Date.now() - S.began) / 6e4))} min`)), up && h('button', { class: 'when', id: 'when', tap: whichDay }, h('span', {}, whenText(up)), h('u', {}, 'Change'))),
+      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: [x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, live && !moveOf(x.name) ? h('span', {}, called(x)) : h('button', { class: 'see', 'aria-label': live ? `${x.name}, how to` : `${x.name}, how to, swap or skip`, tap: () => live ? showMove(x.name) : liftSheet(x, w, d) }, called(x)), h('span', { class: 'end' }, x.say, live || x.state && x.r || x.state === 'done' ? null : swapButton(x, w, d)))),
         live ? null : h('li', { class: 'more' }, h('button', { class: 'see', tap: () => addTo(w, d) }, 'Add an exercise')))),
     warn,
     h('button', { class: 'big', tap: () => { if (live) { unlockAudio(); view = 'session'; draw(); } else start(w, d); } }, live ? 'Resume workout' : L.some(x => x.state === 'done') ? 'Continue workout' : 'Start workout'),
-    foot, h('button', { class: 'sync', id: 'sync', tap: sync, 'aria-live': 'polite' }, syncText()));
+    foot, syncLine());
 }
 function session() { return S.phase === 'rest' ? restView() : S.phase === 'count' || S.phase === 'left' ? countView() : setView(); }
 /** Today's lifts beside the current one. Only shown where there is room for two columns. */
@@ -835,16 +949,16 @@ function lineup() {
   })));
 }
 /** Puts a weight or a number of reps on the current set. A set by set lift fills the sets after it that are still empty. */
-function put(k, row, n, v) { if (Array.isArray(S[k][row])) S[k][row] = S[k][row].map((x, i) => i === n || (i > n && x == null) ? v : x); else S[k][row] = v; keep(); draw(); }
+function put(k, row, n, v) { if (Array.isArray(S[k][row])) S[k][row] = S[k][row].map((x, i) => i === n || (i > n && x == null) ? v : x); else S[k][row] = v; if (k === 'wt' && S.own[row]) S.own = { ...S.own, [row]: { ...S.own[row], weight: v } }; keep(); draw(); }
 function setView() {
-  const p = now(), { L } = p, out = p.kind === 'out', free = p.kind === 'work' || p.kind === 'open'; let reps = p.reps;
-  if (out) document.body.className = 'out';
+  const p = now(), { L } = p, out = p.kind === 'out', free = p.kind === 'work' || p.kind === 'open'; let reps = free ? begun().reps ?? p.reps : p.reps;
+  const hard = allOut(p); if (hard) document.body.className = 'out';
   const prev = S.week > 1 && (out || p.kind === 'fail') ? lift(L.row, S.week - 1) : null, needW = p.weight == null && !L.body, needR = free && reps == null;
   const dots = h('div', { class: 'dots', 'aria-hidden': 'true' }, Array.from({ length: p.of }, (_, i) => h('i', { class: i < p.n - 1 ? 'd' : i === p.n - 1 ? 'c' : '' })));
-  const askW = () => adjust(`Weight, ${each(L.name)}`, p.weight, 5, v => put('wt', L.row, p.n - 1, v), 2000), askR = () => adjust('Reps in each set', null, 1, v => put('norm', L.row, p.n - 1, v), 200);
+  const askW = () => adjust(`Weight, ${each(L.name)}${L.own ? '. 0 is body weight' : ''}`, p.weight, 5, v => put('wt', L.row, p.n - 1, v), 2000), askR = () => adjust('Reps in each set', null, 1, v => put('norm', L.row, p.n - 1, v), 200);
   const said = () => `Done, ${some(reps, 'rep')}`, big = h('b', { class: 'n wear' }, fit(reps ?? '?', 3));
   const repBox = needR ? h('button', { class: 'tap', 'aria-label': 'Reps. Tap to enter', tap: askR }, big, h('span', {}, 'reps'))
-    : free ? h('button', { class: 'tap', 'aria-label': `${reps} reps. Tap to change`, tap: () => adjust('Reps you got', reps, 1, v => { reps = v; big.replaceChildren(fit(v, 3)); go.textContent = said(); }, 200) }, big, h('span', {}, reps === 1 ? 'rep' : 'reps'))
+    : free ? h('button', { class: 'tap', 'aria-label': `${reps} reps. Tap to change`, tap: () => adjust('Reps you got', reps, 1, v => { reps = S.live.reps = v; keep(); big.replaceChildren(fit(v, 3)); go.textContent = said(); }, 200) }, big, h('span', {}, reps === 1 ? 'rep' : 'reps'))
     : h('div', {}, big, h('span', {}, out ? 'to beat' : p.kind === 'fail' ? 'reps to go' : reps === 1 ? 'rep' : 'reps'));
   const wBox = p.kind === 'warm' ? h('div', {}, h('b', { class: 'n wear' }, String(p.weight)), h('span', {}, 'lb'))
     : L.body ? h(L.own ? 'button' : 'div', L.own ? { class: 'tap', 'aria-label': 'Body weight. Tap to add weight', tap: askW } : {}, h('b', { class: 'n wear' }, 'BW'), h('span', {}, 'body weight'))
@@ -853,9 +967,9 @@ function setView() {
   // Sets until you are close enough to failure: you decide after each one whether it was the last.
   const open = p.kind === 'open' && !needW && !needR;
   const stop = p.kind === 'open' ? (L.aim ? `Stop with ${L.aim} or fewer reps left` : 'Stop with no reps left') : p.kind === 'fail' ? 'As many as you can' : p.last && L.kind === 'rir' && L.aim != null ? `Aim to have ${some(L.aim, 'rep')} left` : null;
-  return h('div', { class: 'scr split sess' + (out ? ' out tip' : stop ? ' tip' : '') }, topBar(),
-    h('div', { class: 'fill set lead' }, h('h1', { class: 'wear' + (L.name.length > 16 ? ' long' : '') + (L.name.length > 30 ? ' longer' : '') }, L.name), h('p', { class: 'which' }, setName(p)),
-      h('div', { class: 'pair' }, wBox, repBox), (typeof p.weight === 'number' ? barbell(L.name, p.weight) : null) || figure(L.name, 'mid'), dots,
+  return h('div', { class: 'scr split sess' + (hard ? ' out tip' : stop ? ' tip' : '') }, topBar(),
+    h('div', { class: 'fill set lead' }, liveSign(p), h('h1', { class: 'wear' + (L.name.length > 16 ? ' long' : '') + (L.name.length > 30 ? ' longer' : '') }, L.name), h('p', { class: 'which' }, out ? 'Last set' : setName(p)),
+      h('div', { class: 'pair' }, hard && heartLine(), wBox, repBox), (typeof p.weight === 'number' ? barbell(L.name, p.weight) : null) || figure(L.name, 'mid'), dots,
       stop && h('p', { class: 'which stop' }, stop),
       prev?.done ? h('p', { class: 'which ago' }, `Last week: ${tally(prev)}`) : null),
     open ? h('div', { class: 'two even' }, h('button', { class: 'q', tap: () => doneSet(reps, true) }, 'Last set'), go) : go, lineup(),
@@ -887,11 +1001,16 @@ function restView() {
     if (t.textContent !== clock(left)) t.textContent = clock(left);
     arc.style.strokeDasharray = `${k} 100`; arc.style.stroke = left <= 10 ? '#ff4a2e' : ''; return left;
   };
-  const tick = () => { if (paint() <= 0 && document.visibilityState === 'visible') { if (!rang) { rang = true; if (Date.now() - S.until < 5000) chime(); } go(); } };
+  let beeped = 4;
+  const tick = () => {
+    const left = paint(); if (left > 3) beeped = 4;
+    if (left > 0 && left < beeped) { beeped = left; if (document.visibilityState === 'visible') beep(); }
+    if (left <= 0 && document.visibilityState === 'visible') { if (!rang) { rang = true; if (Date.now() - S.until < 5000) chime(); } go(); }
+  };
   ticker = setInterval(tick, 200); paint();
-  const plates = BARBELL.test(p.L.name) && p.weight >= 45 ? plateText(p.weight) : null, reps = p.kind === 'out' ? `beat ${p.reps}` : p.kind === 'fail' ? `${p.reps} to go` : p.reps == null ? 'pick your reps' : some(p.reps, 'rep');
+  const reps = p.kind === 'out' ? `beat ${p.reps}` : p.kind === 'fail' ? `${p.reps} to go` : p.reps == null ? 'pick your reps' : some(p.reps, 'rep');
   return h('div', { class: 'scr split sess resting' }, topBar(), h('div', { class: 'fill lead' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t : ''), h('div', { class: 'ring' }, v, t)), lineup(),
-    h('div', { class: 'next' + (moveOf(p.L.name) ? ' pic' : '') }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', {}, p.L.name), h('p', {}, `${weightText({ ...p.L, weight: p.weight, body: p.L.body && p.kind !== 'warm' })}, ${reps}`), plates && h('p', { class: 'mute' }, plates)),
+    h('div', { class: 'next' }, h('div', { class: moveOf(p.L.name) ? 'pic' : null }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', { class: p.L.name.length > 14 ? 'long' : null }, p.L.name), h('p', {}, `${weightText({ ...p.L, weight: p.weight, body: p.L.body && p.kind !== 'warm' })}, ${reps}`)), typeof p.weight === 'number' ? loadBar(p.L.name, p.weight) : null),
     h('div', { class: 'two' }, h('button', { class: 'q', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'big alt', tap: () => { unlockAudio(); go(); } }, 'Start now')),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo')));
 }
@@ -901,7 +1020,7 @@ function done() {
       n && h('p', { class: 'mute' }, n.why === 'missed' ? `Still to do this week: week ${n.w}, day ${n.d}` : `Next: week ${n.w}, day ${n.d}${n.date ? ', ' + dayName(n.date) : ''}`)),
     h('ul', { class: 'lifts aside' }, S.results.map(r => h('li', { style: 'display:block' }, h('div', { style: 'display:flex;justify-content:space-between' }, h('span', {}, r.name), h('span', {}, r.say)), h('p', { class: 'mute', style: 'font-weight:500;font-size:16px' }, r.t))), h('li', { class: 'more' }, h('button', { class: 'see', tap: addNow }, 'Add an exercise')))),
     warning(),
-    h('button', { class: 'big', tap: closeSession }, 'Finish'), h('button', { class: 'sync', id: 'sync', tap: sync, 'aria-live': 'polite' }, syncText()));
+    h('button', { class: 'big', tap: closeSession }, 'Finish'), syncLine());
 }
 
 /* ---------- sheets that slide over a screen ---------- */
@@ -911,6 +1030,16 @@ function openSheet(title, ...kids) {
 }
 const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
 addEventListener('keydown', e => { if (e.key === 'Escape') shut(); });
+/** Asks first. Only for what Undo cannot bring back. The safe answer is at the bottom, where a hasty second tap lands. */
+function really(title, text, yes, act, no) {
+  openSheet(title, h('p', { style: 'font-size:18px;margin-bottom:18px' }, text), h('button', { class: 'big', tap: () => { shut(); act(); } }, yes), h('button', { class: 'big alt', style: 'margin-top:12px', tap: shut }, no));
+}
+/** Leaving a workout early. */
+function leave() {
+  const L = cur(), n = S.reps[L.row]?.length || 0, lost = n ? ` The ${some(n, 'set')} of ${L.name} you just did will not be saved.` : '', open = S.order.slice(S.at).map(k => item(k).name);
+  if (!S.results.length) return really('Cancel this workout?', S.step || n ? 'The sets you did will not be saved.' : 'Nothing has been saved yet.', 'Cancel workout', closeSession, 'Keep lifting');
+  really('End workout here?', `${some(S.results.length, 'lift')} saved. Still open: ${all(open)}.${lost}`, 'End workout', finish, 'Keep lifting');
+}
 /** A number you can type or step up and down. With nothing to start from, the keyboard opens right away. */
 function adjust(title, val, by, cb, most = 1000) {
   const n = h('input', { class: 'n ask', id: 'ask', inputMode: 'decimal', autocomplete: 'off', value: val ?? '', placeholder: '0', 'aria-label': title }), read = () => num(n.value);
@@ -927,9 +1056,9 @@ function menu() {
   if (!S.reps[L.row].length) opts.push(h('button', { class: 'opt', tap: go(swapNow) }, `Swap ${L.name}`));
   if (!S.reps[L.row].length && L.instead) opts.push(h('button', { class: 'opt', tap: go(planNow) }, `Do ${L.instead} after all`));
   if (L.own && S.reps[L.row].length && S.phase !== 'count') opts.push(h('button', { class: 'opt', tap: go(() => { remember(); finishLift(now()); }) }, `Save ${some(S.reps[L.row].length, 'set')} and move on`));
-  opts.push(h('button', { class: 'opt', tap: go(skipNow) }, `Skip ${L.name}`), h('button', { class: 'opt', tap: go(addNow) }, 'Add an exercise'));
+  opts.push(h('button', { class: 'opt', tap: go(() => { const n = S.reps[L.row].length; n ? really(`Skip ${L.name}?`, `You did ${some(n, 'set')} of it. ${n === 1 ? 'It' : 'They'} will not be saved.`, 'Skip it', skipNow, 'Keep lifting') : skipNow(); }) }, `Skip ${L.name}`), h('button', { class: 'opt', tap: go(addNow) }, 'Add an exercise'));
   opts.push(h('button', { class: 'opt', tap: go(() => { view = 'home'; keep(); release(); draw(); }) }, 'Pause and go home'));
-  opts.push(h('button', { class: 'opt', tap: go(() => S.results.length ? finish() : closeSession()) }, S.results.length ? 'End workout here' : 'Cancel workout'));
+  opts.push(h('button', { class: 'opt', tap: go(leave) }, S.results.length ? 'End workout here' : 'Cancel workout'));
   openSheet('Workout', ...opts);
 }
 /** True, with a way back to it, when a workout is half done. */
@@ -949,9 +1078,9 @@ function pick() {
 function review(w, d) {
   const again = () => review(w, d), when = Math.max(0, ...logNow().filter(r => r[0].startsWith(tab() + ' ') && r[2] === w && r[3] === d).map(r => r[1])) || Date.now(), base = { tab: tab(), week: w, day: d };
   const own = (key, o, fix) => { save({ ...base, type: 'own', row: key, name: o.name, instead: o.instead, body: !o.weight, weight: o.weight, sets: Array(o.sets).fill(o.reps), at: when, fix }); again(); };
-  const skipped = x => openSheet(x.L.name, h('button', { class: 'opt', tap: () => fix(x.L, w, d) }, 'I did it'), h('button', { class: 'opt', tap: () => another(x.L.name, x.L.lo, 'Save', o => own(x.key, o, true)) }, 'I did something else instead'), h('button', { class: 'opt', tap: () => { shut(); unskip(x.key, x.L.name, base); again(); } }, 'It is still to do'), h('button', { class: 'link', tap: again }, 'Back'));
+  const skipped = x => openSheet(x.L.name, h('button', { class: 'opt', tap: () => fix(x.L, w, d) }, 'I did it'), h('button', { class: 'opt', tap: () => another(x.L.name, x.L, o => own(x.key, o, true), { ask: true }) }, 'I did something else instead'), h('button', { class: 'opt', tap: () => { shut(); unskip(x.key, x.L.name, base); again(); } }, 'It is still to do'), h('button', { class: 'link', tap: again }, 'Back'));
   openSheet(`Week ${w}, day ${d}`, ...agenda(w, d).map(x => h('button', { class: 'opt', tap: () => x.state === 'off' ? skipped(x) : x.r ? fixOther(x, w, d, again) : fix(x.L, w, d) }, h('span', {}, called(x)), h('span', {}, x.state ? x.say : 'Not logged'))),
-    h('button', { class: 'opt', tap: () => another('', 3, 'Save', o => own(newKey(w, d, {}), o)) }, 'Add an exercise'), h('p', { class: 'mute', style: 'margin-top:12px' }, 'Tap a lift to fix it.'));
+    h('button', { class: 'opt', tap: () => another('', null, o => own(newKey(w, d, {}), o), { ask: true }) }, 'Add an exercise'), h('p', { class: 'mute', style: 'margin-top:12px' }, 'Tap a lift to fix it.'));
 }
 /** Changes what was logged for one lift, asking for exactly what this program writes down. */
 function fix(L, w, d) {
@@ -1247,37 +1376,152 @@ function progress() {
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back')));
 }
 
+/* ---------- reminders ---------- */
+/* This phone writes the messages, because it knows every template, your weights and your swaps. The sheet keeps them, checks at the time you set
+   whether the workout is still open, and sends the right one. iPhone shows no pictures in a web app's notifications, so a tap opens the briefing. */
+const all = names => names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0] || '';
+/** Sets and reps in a few characters: 5 x 5, last set 10+ */
+function scheme(L) {
+  const n = Array.isArray(L.norm) ? L.norm.map(x => x ?? '?').join('/') : L.norm, sets = goalText(L);
+  if (L.kind === 'total') return some(L.lo, 'set') + (L.target ? `, ${L.target} reps in all` : '');
+  if (L.kind === 'each') return `${n} reps`;
+  return (n == null ? `${sets} sets` : `${sets} \u00d7 ${n}`) + (L.kind === 'last' && L.target != null ? `, last set ${L.target}+` : L.kind === 'rir' && L.aim != null ? L.aim ? `, stop with ${L.aim} left` : ', last set all out' : '');
+}
+/** What is still to do in one workout, with the changes you already made to it, and about how long it takes. */
+function brief(w, d) {
+  const P = prepFor(w, d), list = agenda(w, d, P), items = list.filter(x => !x.state).map(x => { const o = P.own[x.key], L = x.L; return { ...x, main: o ? !!o.big : !!L.main, plan: o ? `${o.sets} \u00d7 ${o.reps}` : scheme(L), sets: o ? o.sets : L.lo, core: !o && CORE.test(x.name), warm: !o && L.tm && !L.easy }; });
+  const time = items.reduce((t, x) => t + 60 + x.sets * (40 + (x.core ? rests.main : x.main ? rests.aux : rests.acc)) + (x.core && x.warm ? 4 * (30 + rests.warm) : 0), 0);
+  return { items, whole: list.filter(x => x.state !== 'off').length, minutes: Math.max(5, Math.round(time / 300) * 5) };
+}
+/** The message for each training day, for the next time it comes around. */
+function notes() {
+  const T = train(), W = plan().weeks, fresh = !logNow().some(r => r[0].startsWith(tab() + ' '));
+  return turns().filter(x => x.date).map(x => {
+    const B = brief(x.w, x.d), top = B.items.filter(i => i.main), first = (top.length ? top : B.items).slice(0, 4), more = B.items.filter(i => !first.includes(i)); if (!B.items.length) return null;
+    const long = `About ${B.minutes} min. Week ${x.w} of ${W}${deload(x.w) ? ', a deload: go easy' : ''}.`, cols = L => plan().cols(L.head, x.w)[L.kind === 'rir' ? 'sets' : L.kind];
+    return {
+      d: x.d, w: x.w, wd: T[x.d - 1], on: iso(fresh && x.why === 'missed' ? addDays(x.date, 7) : x.date), all: B.whole, // days before your very first workout were not missed
+      title: `\ud83c\udfcb\ufe0f Day ${x.d}: ${list(first.map(i => i.name))}`, body: [...first.map(i => `${i.name}: ${i.say}, ${i.plan}`), more.length ? `Plus ${all(more.map(i => i.name))}` : '', long].filter(Boolean).join('\n'),
+      late: `\u23f0 Day ${x.d} is still waiting`, short: `${all(B.items.map(i => i.name))}. About ${B.minutes} min.`, miss: `\u21a9\ufe0f ${WEEKDAY[T[x.d - 1]]}'s workout is still open`,
+      lifts: B.items.filter(i => i.L).map(i => [i.key, cols(i.L), i.name])
+    };
+  }).filter(Boolean);
+}
+const canPush = () => 'PushManager' in window && 'Notification' in window && 'serviceWorker' in navigator, granted = () => canPush() && Notification.permission === 'granted';
+const fromKey = k => Uint8Array.from(atob(k.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+/** The address this phone gets its notifications at. Made again when it is gone, or when it belongs to another sheet. */
+async function address() {
+  const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((_, no) => setTimeout(() => no(new Error('The app is not ready yet. Close it, open it again and retry.')), 8000))]), key = fromKey(pushKey);
+  let sub = await reg.pushManager.getSubscription(); const was = sub?.options?.applicationServerKey;
+  if (sub && was && String(new Uint8Array(was)) !== String(key)) { await sub.unsubscribe(); sub = null; }
+  return sub || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+}
+/** Leaves the newest messages with the sheet. With test, the sheet also sends one right away. */
+let telling = false;
+async function tell(test) {
+  const sub = (await address()).toJSON(), times = [...trained().values()].flat(), body = { sub: { endpoint: sub.endpoint, keys: sub.keys }, zone: Intl.DateTimeFormat().resolvedOptions().timeZone, app: location.origin + location.pathname.replace(/[^/]*$/, ''), tab: tab(), done: times.length ? iso(new Date(Math.max(...times))) : '', days: notes() }, told = JSON.stringify(body);
+  if (!test && alerts?.told === told) return null;
+  const { j } = await ask(conn, { push: { ...body, test } });
+  alerts = j.push.on ? { told } : null; LS.set('push', alerts); return j.push;
+}
+/** After every answer from the sheet. Sends nothing while the messages are still the same. */
+async function keepAlerts() {
+  if (!alerts || telling || conn.demo || script < 3 || !pushKey || !days().length) return;
+  if (!granted()) { if (canPush()) { alerts = null; LS.set('push', null); } return; } // switched off in the iPhone's settings
+  telling = true; try { await tell(); } catch { /* the next check tries again */ } telling = false;
+}
+/** The 1 on the app's icon: today's workout is waiting. */
+function badge() {
+  if (!alerts || !navigator.setAppBadge || !days().length) return;
+  const x = due(); (x && (x.why === 'today' || x.why === 'begun') ? navigator.setAppBadge(1) : navigator.clearAppBadge()).catch(() => {});
+}
+let said = '';
+async function alertsOn() {
+  said = '';
+  try {
+    if (await Notification.requestPermission() !== 'granted') { said = Notification.permission === 'denied' ? '' : 'Notifications were not allowed, so reminders are off.'; return draw(); }
+    said = 'Turning on'; telling = true; draw(); const x = due(), n = x && notes().find(n => n.d === x.d);
+    alerts = { told: '' }; const got = await tell({ title: '\ud83d\udd14 Reminders are on', body: n ? `Next is Day ${n.d}${x.date ? ' on ' + dayName(x.date) : ''}.\n${n.body}` : 'You will hear from your next workout.' });
+    said = got.sent ? 'A test is on its way to this phone.' : got.message || 'The test could not be sent.';
+    if (!queue.some(o => o.type === 'remind')) save(remindOp());
+  } catch (e) { if (!alerts?.told) alerts = null; said = e.message && e.name !== 'AbortError' && e.name !== 'TypeError' ? e.message : e.code === 'key' ? 'The key does not match.' : 'No connection. Try again when you have signal.'; }
+  telling = false; LS.set('push', alerts); if (view === 'settings') draw();
+}
+async function alertsOff() {
+  alerts = null; LS.set('push', null); said = ''; navigator.clearAppBadge?.().catch(() => {}); draw();
+  try { const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription(); if (sub) { const off = sub.endpoint; await sub.unsubscribe(); await ask(conn, { push: { off } }); } } catch { /* the push service tells the sheet that this phone is gone */ }
+}
+const hour = t => t === 'off' ? 'Off' : new Date('2000-01-01T' + t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+/** The part of Settings about reminders. */
+function reminders() {
+  const say = t => h('p', { class: 'mute', role: 'status', style: 'margin:0 0 14px' }, t), put = (k, v) => { remindAt = { ...remindAt, [k]: v }; LS.set('remind', remindAt); save(remindOp()); draw(); };
+  const when = (k, label, about) => h('button', { class: 'opt', tap: () => {
+    const t = h('input', { type: 'time', id: 'time', 'aria-label': label, value: remindAt[k] === 'off' ? { am: '07:00', pm: '20:30' }[k] : remindAt[k] });
+    openSheet(label, h('p', { class: 'mute', style: 'margin-bottom:12px' }, about), t, h('button', { class: 'big', style: 'margin-top:16px', tap: () => { if (/^\d\d:\d\d/.test(t.value)) { shut(); put(k, t.value.slice(0, 5)); } } }, 'Set'), remindAt[k] !== 'off' && h('button', { class: 'link', tap: () => { shut(); put(k, 'off'); } }, 'Turn this one off'));
+  } }, h('span', {}, label), h('span', {}, hour(remindAt[k])));
+  const kids = !canPush() ? [say(navigator.standalone === false ? 'Add the app to your Home Screen to get reminders.' : 'This browser cannot show reminders.')]
+    : script < 3 || !pushKey ? [say('Reminders need the new script in your spreadsheet. Paste it in, run setup, and deploy a new version.')]
+    : Notification.permission === 'denied' ? [say(`Notifications are off for ${NAME}. Turn them on in your iPhone's Settings, under Notifications.`)]
+    : !alerts || said === 'Turning on' ? [h('button', { class: 'opt', disabled: telling, tap: alertsOn }, h('span', {}, 'Turn on reminders', h('small', {}, 'Your workout in the morning, and a nudge if it is not done')), h('span', {}, telling ? 'One moment' : 'Off')), said && said !== 'Turning on' && say(said)]
+    : [when('am', 'Workout today', 'On training days: what you will lift, with weights, sets and reps. Not sent when it is already done.'), when('pm', 'Not done yet', 'On training days, only when lifts are still open.'),
+      h('button', { class: 'opt', role: 'switch', 'aria-checked': String(remindAt.off === 'on'), tap: () => put('off', remindAt.off === 'on' ? 'off' : 'on') }, h('span', {}, 'Make-up on a day off', h('small', {}, 'Once, for a workout you missed this week')), h('span', {}, remindAt.off === 'on' ? 'On' : 'Off')),
+      h('button', { class: 'opt', tap: alertsOn }, h('span', {}, 'Send a test')), h('button', { class: 'opt', tap: alertsOff }, h('span', {}, 'Turn off reminders')), said && say(said)];
+  return [h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Reminders'), ...kids, h('div', { style: 'height:18px' })];
+}
+/** What a reminder opens: the workout at a glance, with every exercise moving. */
+function briefing() {
+  const up = S && S.phase !== 'end' || !days().length ? null : upNow(); if (!up) { view = 'home'; return home(); }
+  const { w, d } = up, B = brief(w, d), P = prepFor(w, d); if (!B.items.length) { view = 'home'; return home(); }
+  return h('div', { class: 'scr roomy glance' }, h('div', { class: 'fill scroll', style: 'justify-content:flex-start' },
+      h('p', { class: 'mute', style: 'font-weight:600;margin-top:10px' }, `Week ${w} of ${plan().weeks}${deload(w) ? ', deload' : ''}`), h('h1', { class: 'wear brief' }, `Day ${d}`), h('p', { class: 'mute', style: 'font-weight:600' }, `${whenText(up)}. ${some(B.items.length, 'lift')}, about ${B.minutes} min`),
+      h('ul', { class: 'cards' }, B.items.map(x => {
+        const was = w > 1 && x.L && !P.own[x.key] ? lift(x.key, w - 1) : null;
+        return h('li', { class: [x.main ? 'main' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, figure(x.name, 'mini') || h('div', { class: 'move mini none' }), h('div', {}, h('h2', {}, x.name), h('p', {}, h('b', { class: 'n' }, x.say), ' ', x.plan), x.was ? h('p', { class: 'mute' }, `Instead of ${x.was}`) : was?.done ? h('p', { class: 'mute' }, `Last week: ${tally(was)}`) : null), swapButton(x, w, d));
+      }))), warning(),
+    h('button', { class: 'big', tap: () => start(w, d) }, 'Start workout'),
+    h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Home')));
+}
+/** A tapped reminder opens the app at ...?go=4, the training day it was about. */
+function opened(url) {
+  const d = +(new URL(url, location.href).searchParams.get('go') || 0); if (!d) return false;
+  if (S && S.phase !== 'end') return true; // a workout in progress comes first
+  if (turns().some(x => x.d === d)) want = { d, on: today() };
+  view = 'today'; return true;
+}
+
 /* ---------- settings and first connection ---------- */
 function connect() {
   const first = !conn, demo = conn?.demo, u = h('input', { id: 'u', type: 'url', value: conn?.url || '', placeholder: 'https://script.google.com/macros/s/.../exec', autocomplete: 'off', autocapitalize: 'off', spellcheck: false }), k = h('input', { id: 'k', type: 'password', value: conn?.key || '', autocomplete: 'off' }), err = h('p', { class: 'err', role: 'alert', style: 'font-size:17px;margin-top:12px' });
   const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories'], ['warm', 'Warm-ups']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); save(restsOp()); }) }, h('span', {}, label), val); });
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
-  let sure = false;
+  let sure = false, save1;
   return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : version(), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
-    h('button', { class: 'big', tap: () => {
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, demo ? null : reminders(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
+    save1 = h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }
       if (key.length < 20) { err.textContent = 'Paste the whole key from the Execution log.'; return; }
       const other = !!conn && (demo || url !== conn.url), next = other || !conn?.tab ? { url, key } : { url, key, tab: conn.tab };
-      if (other && !demo && queue.length && !sure) { sure = true; err.textContent = `${some(queue.length, 'entry', 'entries')} did not reach your current spreadsheet yet. Tap Save again to switch and lose ${queue.length === 1 ? 'it' : 'them'}.`; return; }
+      const lost = other && !demo ? [queue.length && `${some(queue.length, 'entry has', 'entries have')} not reached your current spreadsheet yet`, S && S.phase !== 'end' && 'you are in the middle of a workout'].filter(Boolean).join(', and ') : '';
+      if (lost && !sure) return really('Switch spreadsheets?', `${lost[0].toUpperCase() + lost.slice(1)}. That will be lost.`, 'Switch', () => { sure = true; save1.click(); }, 'Stay here');
       if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
-      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo'].forEach(k => localStorage.removeItem('lift.' + k)); }
       conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }
 
 /* ---------- boot ---------- */
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
-  if (view === 'session' && S) { hold(); draw(); } else if (view === 'home') draw(); // it may be another day by now
-  sync();
-});
-addEventListener('online', sync);
+document.addEventListener('visibilitychange', awake);
+for (const e of ['pageshow', 'focus', 'online']) addEventListener(e, awake);
+addEventListener('offline', () => { if (conn && !conn.demo) { problem ||= 'offline'; tried = Date.now(); paintSync(); } });
+addEventListener('pointerdown', () => { if (S && audio?.state !== 'running') unlockAudio(); }); // after the app was closed, sound needs a touch before it works again
+setInterval(beat, 5000);
 if (S) view = S.phase === 'end' ? 'done' : 'session';
+if (location.search) { opened(location.href); history.replaceState(null, '', location.pathname); }
+navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) draw(); });
 draw(); loadMoves(); sync();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.().catch(() => {});
