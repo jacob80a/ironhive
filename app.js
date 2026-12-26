@@ -1,6 +1,9 @@
 'use strict';
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
+/* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
+const RELEASED = '2026-12-25 22:43';
+const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
 const LS = {
@@ -949,10 +952,10 @@ function connect() {
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
   let sure = false;
-  return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
+  return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : version(), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
     h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }

@@ -28,6 +28,10 @@ The app never overwrites the template's weight formulas. If you lift a different
 
 To start another program, do the same steps in the new spreadsheet, then change the URL and key in **Settings**.
 
+## Which version you have
+
+Open **Settings**. The date and time under the title say when the version on your phone was finished. After an update, open the app twice: the first time downloads it, the second time shows it.
+
 ## Exercise pictures
 
 Tap a lift's name, or **How to** during a set, to see it move. A lift whose name the app does not recognize has no picture. The pictures for your plan are kept on the phone.
@@ -53,4 +57,4 @@ Never share your key. To replace it, run `resetKey`, then `setup`.
 
 ## Changing the app
 
-After changing files, raise `VERSION` at the top of `sw.js` so phones pick them up. If you change a picture in `moves`, raise `MOVES` there too.
+After changing files, set `VERSION` at the top of `sw.js` and `RELEASED` at the top of `app.js` to the current date and time, so phones pick them up. Both must be the same. If you change a picture in `moves`, raise `MOVES` there too.
