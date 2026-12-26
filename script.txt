@@ -5,7 +5,7 @@
  * 2. Deploy > New deployment > Web app. Execute as: Me. Access: Anyone.
  * Optional, for a Garmin watch: add your Garmin key as GARMIN_KEY in Project Settings > Script Properties. Never paste it in this code.
  */
-const CARDIO = 'Cardio', SETS = 'Sets', SETTINGS = 'App settings', SKIPPED = 'Skipped';
+const CARDIO = 'Cardio', SETS = 'Sets', SETTINGS = 'App settings', SKIPPED = 'Skipped', HALF = 'In progress';
 /** Rest times by the name they have in the App settings tab. You can also change the seconds there. */
 const RESTS = { main: 'Rest: squat, bench, deadlift, OHP', aux: 'Rest: other big lifts', acc: 'Rest: accessories', warm: 'Rest: warm-ups' };
 /** What each column holds, by its heading. The app has the same list. */
@@ -101,12 +101,13 @@ function setsTab(ss) {
     s.getRange(1, 1, 1, 7).setValues([['ID', 'Date', 'Week', 'Day', 'Exercise', 'Weight', 'Reps each set']]).setFontWeight('bold');
     s.setFrozenRows(1);
   }
-  if (s.getMaxColumns() < 8) s.insertColumnsAfter(s.getMaxColumns(), 8 - s.getMaxColumns());
-  const head = s.getRange(1, 8).getDisplayValue();
-  if (head !== 'Instead of') {
-    if (head) s.insertColumnsAfter(7, 1); // a column of your own moves over
-    s.getRange(1, 8).setValue('Instead of').setFontWeight('bold');
-  }
+  if (s.getMaxColumns() < 9) s.insertColumnsAfter(s.getMaxColumns(), 9 - s.getMaxColumns());
+  [[8, 'Instead of'], [9, 'Status']].forEach(x => {
+    const head = s.getRange(1, x[0]).getDisplayValue();
+    if (head === x[1]) return;
+    if (head) s.insertColumnsAfter(x[0] - 1, 1); // a column of your own moves over
+    s.getRange(1, x[0]).setValue(x[1]).setFontWeight('bold');
+  });
   return s;
 }
 /** Rest times in seconds, or null while there is no App settings tab. The app then sends the ones it has. */
@@ -149,6 +150,15 @@ function doPost(e) {
     const req = JSON.parse(e.postData.contents);
     if (!key || req.key !== key) out = { ok: false, code: 'key' };
     else if (req.push) out = { ok: true, push: pushRequest(props, req.push) };
+    else if (req.part) {
+      const lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try {
+        savePart(SpreadsheetApp.openById(props.getProperty('SHEET')), props, req.part);
+        SpreadsheetApp.flush();
+        out = { ok: true };
+      } finally { lock.releaseLock(); }
+    }
     else if (req.garmin) {
       // Garmin gets a request of its own, and is asked before the lock, so a slow answer never holds up a lift.
       const got = garminList(props), lock = LockService.getScriptLock();
@@ -178,7 +188,7 @@ function doPost(e) {
         });
         SpreadsheetApp.flush();
         const tabs = planTabs(ss), pick = n => tabs.find(t => t.name === n), tab = (pick(req.tab) || pick('4x') || tabs[0]).name;
-        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 3, rests: readRests(ss), remind: readRemind(ss), push: pushKey(props) };
+        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 4, rests: readRests(ss), remind: readRemind(ss), push: pushKey(props) };
       } finally { lock.releaseLock(); }
     }
   } catch (err) {
@@ -197,11 +207,11 @@ function readCardio(ss) {
     return r;
   });
 }
-/** Every logged lift with the moment it was done, for the calendar and charts. */
+/** Every logged lift with the moment it was done, for the calendar and charts. A lift you are still doing is left out. */
 function readSets(ss) {
   const sh = setsTab(ss), n = sh.getLastRow();
   if (n < 2) return [];
-  return sh.getRange(2, 1, n - 1, 8).getValues().filter(r => r[0] !== '')
+  return sh.getRange(2, 1, n - 1, 9).getValues().filter(r => r[0] !== '' && r[8] !== HALF)
     .map(r => [String(r[0]), new Date(r[1]).getTime() || 0, Number(r[2]), Number(r[3]), String(r[4]), typeof r[5] === 'number' ? r[5] : String(r[5]), String(r[6]), String(r[7])]);
 }
 
@@ -265,10 +275,31 @@ function saveLift(ss, op) {
 function logRow(ss, op, line) {
   const log = setsTab(ss), at = logAt(log, op);
   if (op.fix && at) line[0] = log.getRange(at, 2).getValues()[0][0]; // a correction keeps the day it was lifted
-  log.getRange(at || log.getLastRow() + 1, 1, 1, 8).setValues([[text(logId(op))].concat(line)]);
+  log.getRange(at || log.getLastRow() + 1, 1, 1, 9).setValues([[text(logId(op))].concat(line, '')]);
 }
 function logId(op) { return (op.tab || '4x') + ' ' + op.week + '-' + op.row; }
 function logAt(log, op) { return find(log, 1, logId(op)) || ((op.tab || '4x') === '4x' ? find(log, 1, op.week + '-' + op.row) : 0); }
+
+/**
+ * The sets so far of the lift you are in the middle of. The app sends them after every set.
+ * They stand in the Sets tab, marked "In progress", until the lift is done. The plan is not touched.
+ */
+function savePart(ss, props, x) {
+  const at = Math.min(num(x.at, 1e12, 1e14, 'time'), Date.now() + 6e4), l = x.line || null, op = l && { tab: String(l.tab).slice(0, 100), week: num(l.week, 1, 200, 'week'), row: String(l.row).slice(0, 10) };
+  if (Number(props.getProperty('PART')) > at) return; // an older message that came in late
+  const line = l && [text(logId(op)), new Date(at), op.week, num(l.day, 1, 7, 'day'), text(String(l.name).trim().slice(0, 60)),
+    Array.isArray(l.weight) ? "'" + l.weight.slice(0, 40).map(v => v == null ? '?' : num(v, 0, 2000, 'weight')).join(', ') : l.body ? 'BW' : l.weight == null ? '' : num(l.weight, 0, 2000, 'weight'),
+    (l.sets || []).slice(0, 40).map(v => num(v, 0, 1000, 'set')).join(', '), text(String(l.instead || '').slice(0, 60)), HALF];
+
+  // Everything is checked. From here on, write. Only one lift is ever half done: its line is replaced, and any other is taken out.
+  props.setProperty('PART', String(at));
+  const log = setsTab(ss), n = log.getLastRow(), rows = n < 2 ? [] : log.getRange(2, 1, n - 1, 9).getDisplayValues();
+  for (let i = rows.length - 1; i >= 0; i--) if (rows[i][8] === HALF && !(op && rows[i][0] === logId(op))) log.deleteRow(i + 2);
+  if (!op) return;
+  const to = logAt(log, op);
+  if (to && log.getRange(to, 9).getDisplayValue() !== HALF) return; // this lift was saved in full already
+  log.getRange(to || log.getLastRow() + 1, 1, 1, 9).setValues([line]);
+}
 
 /**
  * Anything you did that is not in the plan: a planned lift you skipped, another exercise instead of it, or an extra one.
@@ -481,7 +512,7 @@ function remind(e, at) {
 }
 /** The lifts of one day with nothing in the Sets tab and nothing typed in the plan. */
 function stillOpen(ss, tab, note) {
-  const sh = ss.getSheetByName(tab), log = setsTab(ss), n = log.getLastRow(), ids = n < 2 ? [] : log.getRange(2, 1, n - 1, 1).getDisplayValues().map(r => r[0]);
+  const sh = ss.getSheetByName(tab), log = setsTab(ss), n = log.getLastRow(), ids = n < 2 ? [] : log.getRange(2, 1, n - 1, 9).getDisplayValues().filter(r => r[8] !== HALF).map(r => r[0]);
   return note.lifts.filter(x => {
     if (ids.includes(tab + ' ' + note.w + '-' + x[0])) return false;
     if (!sh || x[0] > sh.getLastRow() || x[1] > sh.getLastColumn()) return true;

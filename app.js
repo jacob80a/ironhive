@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-26 08:26';
+const RELEASED = '2026-12-26 09:20';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -25,7 +25,7 @@ let S = LS.get('session', null);      // the workout in progress
 if (S && S.v !== 2) S = null;         // kept by an older version of the app
 if (S) { S.own ??= {}; S.off ??= {}; }
 let prep = LS.get('prep', null);      // changes to a workout you have not started yet: { tab, week, day, off, own }
-let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders
+let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders. 4 saves each set as you do it
 let checked = LS.get('checked', 0);   // when this phone last heard from the sheet
 let alerts = LS.get('push', null);    // while this phone wants reminders: { told }, the last messages the sheet got
 let remindAt = LS.get('remind', { am: '07:00', pm: '20:30', off: 'on' }), pushKey = LS.get('pushkey', '');
@@ -335,6 +335,7 @@ function beat() {
   if (syncing) { if (since > 35000) fresh(); }
   else if (waiting() || problem) { if (since > Math.min(12e4, 5000 * 2 ** misses)) sync(!waiting()); }
   else if (since > 6e4 && view !== 'session') sync(true);
+  if (Date.now() - told > Math.min(12e4, 5000 * 2 ** deaf)) share();
   paintSync();
 }
 /** Back on screen, or back online. */
@@ -342,6 +343,25 @@ function awake() {
   if (document.visibilityState !== 'visible') return;
   if (view === 'session' && S) { hold(); draw(); } else if (view === 'home') { date = today(); draw(); } // it may be another day by now
   misses = 0; if (syncing && Date.now() - tried > 4000) fresh(); else if (!syncing && Date.now() - tried > 2000 || problem) sync();
+  share();
+}
+
+/* ---------- each set goes to the sheet as you do it ---------- */
+/* A small message of its own, so the plan does not come back after every set. It only shows your sets in the sheet: your place in the workout is kept on the phone. */
+let shared = LS.get('shared', ''), sharing = false, told = 0, deaf = 0;
+/** The lift you are in the middle of, for its line in the Sets tab. Nothing before the first set and after the last. */
+function half() {
+  if (!S || S.phase === 'end') return null;
+  const L = cur(), sets = S.reps[L.row];
+  return sets?.length ? { tab: S.tab, week: S.week, day: S.day, row: L.row, name: L.name, instead: L.instead || '', body: !!L.body, weight: S.wt[L.row], sets } : null;
+}
+async function share() {
+  if (!conn || conn.demo || script < 4 || sharing) return;
+  const to = conn, line = half(), now = line ? JSON.stringify(line) : ''; if (now === shared) return;
+  let ok = false; sharing = true; told = Date.now();
+  try { await ask(to, { part: { at: told, line } }); ok = true; deaf = 0; } catch { deaf++; } // the heartbeat tries again
+  sharing = false;
+  if (ok && conn?.url === to.url) { shared = now; LS.set('shared', shared); share(); }
 }
 /** Has the sheet collect new cardio from Garmin. It has a request of its own, so lifts never wait for it. */
 let asking = 0;
@@ -444,7 +464,7 @@ function ready(key) { const o = S.own[key], L = o || lift(key, S.week); S.wt[key
 /** Anything the sheet refused, with a way to let it go. */
 const warning = () => refused.length ? h('div', { class: 'warn', role: 'alert' }, `The sheet did not take ${refused[0].op.name || refused[0].op.kind}. ${refused[0].message}.`, h('button', { class: 'link', tap: () => { const o = refused[0].op; really('Discard this entry?', `${o.name || o.kind} never reached your sheet, so this cannot be undone.`, 'Discard it', () => { refused = refused.filter(b => b.op !== o); queue = queue.filter(q => q !== o); LS.set('queue', queue); draw(); }, 'Keep it'); } }, 'Discard this entry'))
   : problem && problem !== 'offline' ? h('p', { class: 'warn', role: 'alert' }, problem) : null;
-const keep = () => { LS.set('session', S); if (!past.length) LS.set('undo', past); };
+const keep = () => { LS.set('session', S); if (!past.length) LS.set('undo', past); share(); };
 /** One exercise of this workout: a lift from the plan, or one of your own in its place or on top of it. */
 function item(key) {
   const o = S.own[key]; if (!o) return lift(key, S.week);
@@ -475,7 +495,7 @@ function back() { if (past.length) { const off = S.off; S = JSON.parse(past.pop(
 function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name) ? rests.main : p.L.main || p.L.big ? rests.aux : rests.acc; }
 function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; }
 function doneSet(reps, stop) {
-  remember(); unlockAudio();
+  remember(); unlockAudio(); tock();
   const p = now(), row = p.L.row;
   if (p.kind === 'out' || p.kind === 'fail') { S.phase = 'count'; S.entry = p.kind === 'out' ? p.L.target : S.reps[row].at(-1) ?? Math.ceil((p.L.target ?? 30) / p.L.lo); keep(); return draw(); }
   if (p.kind !== 'warm') { S.reps[row].push(reps); hit(); }
@@ -507,7 +527,7 @@ function finishLift(p, left) {
   rest(restFor(p), v); keep(); draw();
 }
 function finish() { setTimeout(() => sparks(140), 200); S.phase = 'end'; S.ended = Date.now(); keep(); view = 'done'; draw(); }
-function closeSession() { S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; release(); draw(); sync(); }
+function closeSession() { S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; release(); draw(); sync(); share(); }
 
 /* ---------- phone behaviour: screen stays on, timer chimes ---------- */
 async function hold() { try { if (!wake && navigator.wakeLock && document.visibilityState === 'visible') { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); } } catch { /* not supported */ } }
@@ -521,6 +541,10 @@ function unlockAudio() {
 /** A soft tick for each of the last three seconds of a rest, much quieter than the chime that follows. */
 function beep() {
   try { const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime; o.type = 'sine'; o.frequency.value = 660; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.12, t + .012); g.gain.exponentialRampToValueAtTime(.0001, t + .11); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .13); } catch { /* silent */ }
+}
+/** Two quick notes going up: your set is in. Lower and shorter than the chime at the end of a rest. */
+function tock() {
+  try { [[523, 0], [784, .075]].forEach(([f, d]) => { const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + d; o.type = 'triangle'; o.frequency.value = f; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.45, t + .008); g.gain.exponentialRampToValueAtTime(.0001, t + .13); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .15); }); } catch { /* silent */ }
 }
 function chime() {
   try { [0, .18, .36].forEach((d, i) => { const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + d; o.frequency.value = i === 2 ? 1175 : 880; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.4, t + .02); g.gain.exponentialRampToValueAtTime(.0001, t + .16); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .18); }); } catch { /* silent */ }
@@ -783,8 +807,16 @@ function liftSheet(x, w, d) {
 }
 function addTo(w, d) { another('', null, o => { const P = prepFor(w, d), key = newKey(w, d, P.own); P.own[key] = o; setPrep(P); flash = key; draw(); }); }
 /** The same choices during a workout. */
-function swapNow() { const L = cur(), was = L.own ? L.instead : L.name; another(was, L, o => { remember(); S.own = { ...S.own, [L.row]: o }; ready(L.row); S.step = 0; S.phase = 'set'; keep(); draw(); }, { back: L.instead ? planNow : null }); }
-function planNow() { remember(); const key = cur().row; S.own = { ...S.own }; delete S.own[key]; ready(key); S.step = 0; S.phase = 'set'; keep(); draw(); }
+function swapNow(key = S.order[S.at]) {
+  const L = item(key), was = L.own ? L.instead : L.name, n = S.reps[key]?.length || 0;
+  const put = o => {
+    remember(); S.own = { ...S.own }; if (o) S.own[key] = o; else delete S.own[key];
+    ready(key); if (key === S.order[S.at]) { S.step = 0; S.live = null; if (S.phase !== 'rest') S.phase = 'set'; } // a rest that runs goes on
+    flash = String(key); keep(); draw();
+  };
+  const list = () => another(was, L, put, { back: L.instead ? () => put(null) : null });
+  n ? really(`Swap ${L.name}?`, `You did ${some(n, 'set')} of it. ${n === 1 ? 'It' : 'They'} will not be saved.`, 'Swap it', list, 'Keep lifting') : list();
+}
 function addNow() {
   another('', null, o => {
     remember(); const key = newKey(S.week, S.day, S.own); S.own = { ...S.own, [key]: o }; S.order.push(key); S.all++; ready(key);
@@ -928,17 +960,18 @@ function home() {
   const foot = h('div', { class: 'foot nav' }, h('button', { class: 'link', tap: () => { month = 0; view = 'progress'; draw(); } }, 'Progress'), h('button', { class: 'link', tap: () => { view = 'cardio'; draw(); } }, 'Cardio'), h('button', { class: 'link', tap: pick }, 'All days'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
   const warn = warning();
   if (!n) return h('div', { class: 'scr split home' }, h('div', { class: 'fill lead' }, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, `All ${W} weeks are logged. For another round, make a fresh copy of the spreadsheet and connect it in Settings.`)), warn, foot);
-  const [w, d] = n, L = agenda(w, d, live ? S : prepFor(w, d));
+  const [w, d] = n, L = agenda(w, d, live ? S : prepFor(w, d)), open = key => S.order.slice(S.at).find(k => k == key);
   return h('div', { class: 'scr home split' },
     h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' },
       h('div', { class: 'lead' }, hive(w), h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${W}${deload(w) ? ', deload' : ''}`),
-        h('h1', { class: 'wear' }, `Day ${d}`), live && h('p', { class: 'live', style: 'margin:10px 0 0' }, h('i', { 'aria-hidden': 'true' }), h('span', {}, 'Workout in progress'), h('b', {}, `${Math.max(1, Math.round((Date.now() - S.began) / 6e4))} min`)), up && h('button', { class: 'when', id: 'when', tap: whichDay }, h('span', {}, whenText(up)), h('u', {}, 'Change'))),
-      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: [x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, live && !moveOf(x.name) ? h('span', {}, called(x)) : h('button', { class: 'see', 'aria-label': live ? `${x.name}, how to` : `${x.name}, how to, swap or skip`, tap: () => live ? showMove(x.name) : liftSheet(x, w, d) }, called(x)), h('span', { class: 'end' }, x.say, live || x.state && x.r || x.state === 'done' ? null : swapButton(x, w, d)))),
+        h('h1', { class: 'wear' }, `Day ${d}`), live && h('p', { class: 'live', style: 'margin:10px 0 0;align-self:flex-start' }, h('i', { 'aria-hidden': 'true' }), h('span', {}, 'Workout in progress'), h('b', {}, `${Math.max(1, Math.round((Date.now() - S.began) / 6e4))} min`)), up && h('button', { class: 'when', id: 'when', tap: whichDay }, h('span', {}, whenText(up)), h('u', {}, 'Change'))),
+      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: [x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, live && !moveOf(x.name) ? h('span', {}, called(x)) : h('button', { class: 'see', 'aria-label': live ? `${x.name}, how to` : `${x.name}, how to, swap or skip`, tap: () => live ? showMove(x.name) : liftSheet(x, w, d) }, called(x)), h('span', { class: 'end' }, x.say, live ? open(x.key) && h('button', { class: 'swap', 'aria-label': `Swap ${x.name}`, tap: () => swapNow(open(x.key)) }, 'Swap') : x.state && x.r || x.state === 'done' ? null : swapButton(x, w, d)))),
         live ? null : h('li', { class: 'more' }, h('button', { class: 'see', tap: () => addTo(w, d) }, 'Add an exercise')))),
     warn,
     h('button', { class: 'big', tap: () => { if (live) { unlockAudio(); view = 'session'; draw(); } else start(w, d); } }, live ? 'Resume workout' : L.some(x => x.state === 'done') ? 'Continue workout' : 'Start workout'),
     foot, syncLine());
 }
+const swapLink = () => h('button', { class: 'link', 'aria-label': `Swap ${cur().name}`, tap: () => swapNow() }, 'Swap');
 function session() { return S.phase === 'rest' ? restView() : S.phase === 'count' || S.phase === 'left' ? countView() : setView(); }
 /** Today's lifts beside the current one. Only shown where there is room for two columns. */
 function lineup() {
@@ -973,7 +1006,7 @@ function setView() {
       stop && h('p', { class: 'which stop' }, stop),
       prev?.done ? h('p', { class: 'which ago' }, `Last week: ${tally(prev)}`) : null),
     open ? h('div', { class: 'two even' }, h('button', { class: 'q', tap: () => doneSet(reps, true) }, 'Last set'), go) : go, lineup(),
-    h('div', { class: 'foot' }, h('button', { class: 'link', disabled: !past.length, tap: back }, 'Undo'), moveOf(L.name) && h('button', { class: 'link', tap: () => showMove(L.name) }, 'How to'),
+    h('div', { class: 'foot' }, h('button', { class: 'link', disabled: !past.length, tap: back }, 'Undo'), swapLink(), moveOf(L.name) && h('button', { class: 'link', tap: () => showMove(L.name) }, 'How to'),
       p.kind === 'warm' ? h('button', { class: 'link', tap: () => { remember(); S.step = warmups(L).length; keep(); draw(); } }, 'Skip warm-up') : null));
 }
 function countView() {
@@ -986,7 +1019,7 @@ function countView() {
     hint.textContent = (L.kind === 'total' && L.target != null ? `${sum} of ${L.target} reps. ` : '') + (end ? verdict(K).t.replace(/^Logged\.$/, L.target != null && L.kind === 'last' ? `Target was ${L.target}` : '') : ''); keep();
   };
   const bump = d => () => { S.entry = Math.min(top, Math.max(0, S.entry + d)); paint(); };
-  btn.addEventListener('click', () => { remember(); counted(p, S.entry); }); paint();
+  btn.addEventListener('click', () => { remember(); unlockAudio(); tock(); counted(p, S.entry); }); paint();
   return h('div', { class: 'scr split sess' }, topBar(), h('div', { class: 'fill set lead' }, h('h1', {}, left ? 'How many reps did you have left?' : 'How many did you get?'), h('p', { class: 'which' }, `${L.name}, ${weightText({ ...L, weight: p.weight }).toLowerCase()}`),
     h('div', { class: 'adj' }, h('button', { 'aria-label': 'One less', tap: bump(-1) }, '\u2212'), n, h('button', { 'aria-label': 'One more', tap: bump(1) }, '+')), hint), btn, lineup(),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo')));
@@ -1012,7 +1045,7 @@ function restView() {
   return h('div', { class: 'scr split sess resting' }, topBar(), h('div', { class: 'fill lead' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t : ''), h('div', { class: 'ring' }, v, t)), lineup(),
     h('div', { class: 'next' }, h('div', { class: moveOf(p.L.name) ? 'pic' : null }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', { class: p.L.name.length > 14 ? 'long' : null }, p.L.name), h('p', {}, `${weightText({ ...p.L, weight: p.weight, body: p.L.body && p.kind !== 'warm' })}, ${reps}`)), typeof p.weight === 'number' ? loadBar(p.L.name, p.weight) : null),
     h('div', { class: 'two' }, h('button', { class: 'q', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'big alt', tap: () => { unlockAudio(); go(); } }, 'Start now')),
-    h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo')));
+    h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo'), swapLink()));
 }
 function done() {
   const min = Math.max(1, Math.round(((S.ended || Date.now()) - S.began) / 60000)), n = due(addDays(new Date(), 1));
@@ -1053,8 +1086,7 @@ function menu() {
   const L = cur(), later = S.order.slice(S.at + 1).map(item), fresh = S.step === 0 && !S.reps[S.order[S.at]].length, opts = [];
   const go = f => () => { shut(); f(); };
   if (fresh) later.forEach(x => opts.push(h('button', { class: 'opt', tap: go(() => { remember(); const i = S.order.indexOf(x.row); S.order.splice(i, 1); S.order.splice(S.at, 0, x.row); S.phase = 'set'; keep(); draw(); }) }, h('span', {}, `Do ${x.name} now`), h('span', {}, weightText({ ...x, weight: S.wt[x.row] })))));
-  if (!S.reps[L.row].length) opts.push(h('button', { class: 'opt', tap: go(swapNow) }, `Swap ${L.name}`));
-  if (!S.reps[L.row].length && L.instead) opts.push(h('button', { class: 'opt', tap: go(planNow) }, `Do ${L.instead} after all`));
+  opts.push(h('button', { class: 'opt', tap: go(() => swapNow()) }, `Swap ${L.name}`));
   if (L.own && S.reps[L.row].length && S.phase !== 'count') opts.push(h('button', { class: 'opt', tap: go(() => { remember(); finishLift(now()); }) }, `Save ${some(S.reps[L.row].length, 'set')} and move on`));
   opts.push(h('button', { class: 'opt', tap: go(() => { const n = S.reps[L.row].length; n ? really(`Skip ${L.name}?`, `You did ${some(n, 'set')} of it. ${n === 1 ? 'It' : 'They'} will not be saved.`, 'Skip it', skipNow, 'Keep lifting') : skipNow(); }) }, `Skip ${L.name}`), h('button', { class: 'opt', tap: go(addNow) }, 'Add an exercise'));
   opts.push(h('button', { class: 'opt', tap: go(() => { view = 'home'; keep(); release(); draw(); }) }, 'Pause and go home'));
@@ -1495,11 +1527,12 @@ function connect() {
   const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories'], ['warm', 'Warm-ups']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); save(restsOp()); }) }, h('span', {}, label), val); });
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
+  const behind = conn && !demo && tabs.length && script < 4 ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Paste the new script into your spreadsheet, so every set is saved there as you do it.') : null;
   let sure = false, save1;
   return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : version(), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, demo ? null : reminders(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, behind, using, demo ? null : reminders(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
     save1 = h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }
@@ -1508,7 +1541,7 @@ function connect() {
       const lost = other && !demo ? [queue.length && `${some(queue.length, 'entry has', 'entries have')} not reached your current spreadsheet yet`, S && S.phase !== 'end' && 'you are in the middle of a workout'].filter(Boolean).join(', and ') : '';
       if (lost && !sure) return really('Switch spreadsheets?', `${lost[0].toUpperCase() + lost.slice(1)}. That will be lost.`, 'Switch', () => { sure = true; save1.click(); }, 'Stay here');
       if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
-      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; shared = ''; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo', 'shared'].forEach(k => localStorage.removeItem('lift.' + k)); }
       conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }

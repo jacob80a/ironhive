@@ -35,7 +35,7 @@ For a day at home, or when a machine is taken.
 - **Swap:** tap **Swap** next to a lift, then tap the exercise you want. That is all. To undo it, tap **Swap** again. Your planned lift is at the top of the list.
 - **Skip:** tap the name of a lift, then **Skip it this time**.
 - **Add:** **Add an exercise** is at the end of the list.
-- **During the workout:** open the menu at the top right. You can swap or skip the lift you are on, stop early and keep the sets you did, or add an exercise.
+- **During the workout:** tap **Swap** at the bottom of the screen to change the lift you are on, even when you already did a set. Go home to swap one that comes later. The menu at the top right lets you skip a lift, stop early and keep the sets you did, or add an exercise.
 - **Afterwards:** open the day from **All days** to correct, remove or add one.
 
 Scroll or search the list, or narrow it to exercises without machines. If yours is not there, type its name and tap **Use**. Exercises you did before come up first and start with the sets, reps and weight from last time. For a new one, the app takes the sets and reps of the lift it replaces and asks for the weight at the first set. To change them earlier, tap the exercise's name.
@@ -73,7 +73,9 @@ An iPhone does not show pictures in the notifications of a web app. Tap one to o
 
 A sign at the top shows that a set is running, and for how long. On a set to failure the screen gets a pulse that speeds up while you hold on. The last three seconds of a rest tick softly before the chime. An iPhone on silent plays neither.
 
-Close the app, refresh it or lose your connection, and you come back to the same set, with the same rest time left.
+Each working set is saved to your sheet as soon as you tap **Done**, and two quick notes confirm it. Warm-ups are not saved. A lift you have not finished stands in the Sets tab with **In progress** next to it. Your program tab gets the result after the last set, because the template only has room for that one.
+
+Close the app, refresh it or lose your connection, and you come back to the same set, with the same rest time left. That place is kept on the phone, in the app you started in. Safari, a private tab and the app on your Home Screen do not share it, so always open Ironhive from the Home Screen.
 
 The app asks before it does something you cannot undo, such as canceling or ending a workout early, skipping a lift you already did sets of, or taking a result out of your sheet. For everything else there is **Undo**.
 
