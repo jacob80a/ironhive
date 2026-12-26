@@ -1,19 +1,56 @@
 # Ironhive
 
-A guided lifting app for the free Stronger By Science strength spreadsheet, using the 4 days a week tab. It opens with no signal and syncs later. Your data stays in your own Google Sheet.
+A guided lifting app that runs on the free Stronger By Science spreadsheets. The spreadsheet stays the plan. The app shows you one set at a time, times your rest and writes your results back. It opens with no signal and syncs later. Your data stays in your own Google Sheet.
 
 To try it, open the app and tap **Try the demo**.
 
+## Spreadsheets it reads
+
+Use any of these from the SBS program bundle as it comes, on any "days a week" tab:
+
+- Strength: sets until your reps-in-reserve cutoff, last set RIR, or reps to failure
+- Hypertrophy
+- Linear Progression
+- Novice Hypertrophy
+- Program Builder. Type "Day 1", "Day 2" and so on in column A above each day's lifts, so the app knows where a day starts.
+
+If the spreadsheet has more than one training tab showing, the app asks once which one you train from. You can change it in **Settings**.
+
+The app never overwrites the template's weight formulas. If you lift a different weight than planned, it writes "Used 300 lb." in that lift's Notes.
+
 ## Use it with your own sheet
 
-1. Get the free SBS program bundle from strongerbyscience.com/program-bundle and make a copy of "SBS Strength Program reps to failure" in your Google Drive. Fill in the Quick Setup tab.
+1. Get the free SBS program bundle from strongerbyscience.com/program-bundle and make a copy of the program you want in your Google Drive. Fill in the Quick Setup tab, if it has one.
 2. In your copy, open Extensions > Apps Script. Replace everything there with the contents of `script.txt` and save.
 3. Choose `setup` in the toolbar and click Run. Approve access. Copy the key from the Execution log.
 4. Click Deploy > New deployment > Web app. Execute as: Me. Who has access: Anyone. Copy the web app URL.
-5. On your iPhone, open the app in Safari and tap Share > Add to Home Screen. Open it from the Home Screen and paste the URL and key.
+5. On your iPhone, open the app in Safari and tap Share > Add to Home Screen. Open it from the Home Screen and paste the URL and key. The app remembers them.
+
+To start another program, do the same steps in the new spreadsheet, then change the URL and key in **Settings**.
+
+## Exercise pictures
+
+Tap a lift's name, or **How to** during a set, to see it move. A lift whose name the app does not recognize has no picture. The pictures for your plan are kept on the phone.
+
+The drawings come from [Workout Guide](https://github.com/bryllim/workout-guide) by Bryl Lim, based on [Everkinetic](https://github.com/everkinetic/data), and are licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See `moves/CREDITS.md` for what was changed.
+
+## iPhone and iPhone Duo
+
+Folded, the app shows one column. Open flat or turned sideways it shows two, with nothing important across the crease: the current set on the left, the exercise and the day's lifts on the right. Open and upright, the rest timer sits above the crease and its buttons below.
+
+## Progress
+
+Tap **Progress** on the home screen for a training calendar, strength charts by week, last sets against their targets, weekly volume and best sets. The dates come from the Sets and Cardio tabs in your sheet.
+
+- Planned days follow the number of training days in your plan. For four days they are Monday, Tuesday, Thursday and Friday. Training on another day in the same week makes up for one, so it does not count as missed.
+- Estimated 1-rep max uses the Epley formula: weight x (1 + reps / 30).
+
+## Updating the script
+
+When `script.txt` changes, replace the code in Extensions > Apps Script and save. Then open Deploy > Manage deployments, edit the deployment, choose New version and click Deploy. The URL and key stay the same.
 
 Never share your key. To replace it, run `resetKey`, then `setup`.
 
 ## Changing the app
 
-After uploading changed files, raise the version number at the top of `sw.js` so phones pick them up.
+After changing files, raise `VERSION` at the top of `sw.js` so phones pick them up. If you change a picture in `moves`, raise `MOVES` there too.

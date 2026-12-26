@@ -5,23 +5,34 @@ const NAME = 'Ironhive';
 /* ---------- storage ---------- */
 const LS = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('lift.' + k)) ?? d; } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('lift.' + k, JSON.stringify(v)); } catch { /* full or blocked */ } }
+  /** False when the phone refused to keep it (full or blocked). */
+  set(k, v) { try { localStorage.setItem('lift.' + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
-let conn = LS.get('conn', null);      // {url, key}
-let grid = LS.get('grid', []);        // the 4x tab as shown in the sheet
+/** Entries logged before the app knew about tabs all came from the 4x tab. */
+function named(rows) { return rows.map(r => / /.test(r[0]) ? r : ['4x ' + r[0], ...r.slice(1)]); }
+let conn = LS.get('conn', null);      // {url, key, tab}
+let grid = LS.get('grid', []);        // the training tab as shown in the sheet
+let tabs = LS.get('tabs', []);        // every training tab in the sheet: [{ name, days }]
 let cardio = LS.get('cardio', []);
+let log = LS.get('log', []);          // every logged lift with its date: [id, time, week, day, name, weight, 'reps, reps'], id is 'tab week-row'
+log = named(log);
 let queue = LS.get('queue', []);      // entries not yet confirmed by the sheet
 let S = LS.get('session', null);      // the workout in progress
+if (S && S.v !== 2) S = null;         // kept by an older version of the app
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
+let refused = [];                     // entries the sheet would not take: [{ op, message }]
 let view = 'home', syncing = false, problem = '', past = [], wake = null, audio = null, ticker = 0, rang = false;
 let dir = 'fwd', shown = '';
 let form = LS.get('form', { kind: 'Run', effort: 'Easy' });
 
 /* ---------- small helpers ---------- */
 const app = document.getElementById('app'), sheetEl = document.getElementById('sheet');
-const WEEKS = 21, DAYNAME = ['', 'Monday', 'Tuesday', 'Thursday', 'Friday'];
-const BARBELL = /^(squat|bench press|deadlift|ohp|incline press|romanian deadlift|barbell rows)$/i;
-const CORE = /^(squat|bench press|deadlift|ohp)$/i;
+const WEEKDAY = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+/** Which days to train, counted from Monday, for one to seven training days a week. */
+const train = () => [[0], [0], [0, 3], [0, 2, 4], [0, 1, 3, 4], [0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5]][days().length] || [0, 1, 2, 3, 4, 5, 6];
+/** Lifts done with a 45 lb bar, so the plates can be shown. */
+const BARBELL = { test: n => /\b(squats?|bench|deadlifts?|ohp|press|rdl|(block|rack) pulls?|good ?mornings?|barbell)\b/i.test(n) && !/\b(db|dumbbells?|machine|cable|leg|hack|t-?bar|trap|goblet|split|smith|seated|supported|landmine|pendulum|belt|bulgarian)\b/i.test(n) };
+const CORE = /^((barbell |back |sumo |conventional )?(squat|bench|bench press|deadlift)|ohp|overhead press|block pulls?)$/i;
 const PLATES = [[45, '#2b67cc', 100, 17], [25, '#2f8a50', 78, 14], [10, '#97908c', 56, 12], [5, '#e2314a', 44, 10], [2.5, '#e0ab1c', 34, 8]];
 function h(tag, props, ...kids) {
   const e = document.createElement(tag);
@@ -39,87 +50,213 @@ const s$ = (tag, a) => { const e = document.createElementNS('http://www.w3.org/2
 const num = s => { const n = parseFloat(String(s ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
 const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 const pad = n => String(n).padStart(2, '0');
-const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
-const each = name => /^DB |DB Curl|Hammer|Lateral Raise|DB Raise/i.test(name) ? 'lb each' : 'lb';
+const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => iso(new Date());
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const monday = d => addDays(d, -((d.getDay() + 6) % 7));
+const comma = n => Math.round(n).toLocaleString('en-US');
+const each = name => /\b(db|dumbbells?)\b|hammer|lateral raise/i.test(name) ? 'lb each' : 'lb';
+const some = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+/** A value for one set. Most lifts use the same one for every set; a set by set lift has a list. */
+const nth = (v, i) => Array.isArray(v) ? v[i] : v;
 
 /* ---------- reading the plan ---------- */
+/* Every Stronger By Science template has the same skeleton: Week 1, Week 2 and so on across the top row, Day 1, Day 2 and so on
+   down the first column, and headings that say what each column holds. Nothing here depends on a fixed column, row or number of
+   weeks. What you write down after a lift comes from its headings:
+     last   Reps on last set                      Strength reps to failure, Hypertrophy
+     sets   Sets completed                        Strength
+     rir    Sets completed + RIR on last set      Last set RIR, Linear Progression
+     all    Were all sets completed successfully  Novice Hypertrophy
+     good   Sets completed successfully           Program Builder
+     total  Total reps completed                  Program Builder
+     each   Reps completed, one row for each set  Program Builder */
+const HEADS = {
+  weight: /^weight$/i, norm: /^reps( per( normal)? set)?$/i, target: /^rep[ -]?out target$/i, aim: /^(last set )?RIR (cut-?off|target)$/i, goal: /^(set goal|sets)$/i, sum: /^total reps$/i, notes: /^notes$/i,
+  last: /^reps on last set$/i, rir: /^RIR on last set$/i, all: /^were all sets/i, good: /^sets completed successfully$/i, total: /^total reps completed$/i, each: /^reps completed$/i, sets: /^sets completed$/i
+};
+const KINDS = ['rir', 'last', 'all', 'good', 'total', 'each', 'sets'];
 const cell = (r, c) => String((grid[r - 1] || [])[c - 1] ?? '').trim();
-function dayLifts(day) {
-  const out = []; let d = 0;
-  for (let r = 1; r <= grid.length; r++) {
-    const n = cell(r, 1), m = n.match(/^Day (\d)$/);
-    if (m) { d = +m[1]; continue; }
-    if (d === day && n && n !== 'Accessories' && !/ TM$/.test(n)) out.push({ row: r, name: n, main: / TM$/.test(cell(r - 1, 1)) });
-  }
-  return out;
-}
-function lift(row, week) {
-  const c = 2 + (week - 1) * 7, name = cell(row, 1), q = queue.find(o => o.type === 'lift' && o.row === row && o.week === week);
-  const used = cell(row, c + 6).match(/^Used ([\d.]+) lb/), planned = num(cell(row, c));
-  return {
-    row, name, main: / TM$/.test(cell(row - 1, 1)), planned,
-    weight: q ? q.weight : used ? +used[1] : planned,
-    norm: num(cell(row, c + 1)) ?? 10, target: num(cell(row, c + 2)), sets: num(cell(row, c + 3)) ?? 3,
-    done: q ? q.reps : num(cell(row, c + 4))
+let read = { of: null };
+/** The shape of the training tab, worked out once for each copy of it. */
+function plan() {
+  if (read.of === grid) return read;
+  const starts = [], list = [], byRow = new Map(), memo = new Map();
+  (grid[0] || []).forEach((v, i) => { if (/^week \d+$/i.test(String(v).trim())) starts.push(i + 1); });
+  /** Where each heading is in one week: { weight: 2, norm: 3, ... } */
+  const cols = (head, w) => {
+    const k = head + ' ' + w; if (memo.has(k)) return memo.get(k);
+    const out = {}, end = starts[w] ?? (grid[0] || []).length + 1;
+    for (let c = starts[w - 1]; c < end; c++) for (const n in HEADS) if (out[n] == null && HEADS[n].test(cell(head, c))) out[n] = c;
+    memo.set(k, out); return out;
   };
+  let day = null, head = 0, gap = 0, side = false;
+  for (let r = 2; starts.length && r <= grid.length; r++) {
+    const name = cell(r, 1), c = starts[0];
+    if (HEADS.weight.test(cell(r, c))) { head = r; gap = 0; continue; }
+    if (/^day \d+$/i.test(name)) { day = { lifts: [] }; list.push(day); side = false; gap = 0; continue; }
+    // Program Builder keeps its unused lifts far below the days, so a long empty stretch ends a day.
+    if (!name && !cell(r, c) && !cell(r, c + 1)) { if (++gap >= 10) day = null; continue; }
+    gap = 0;
+    if (/^accessor(y|ies)$/i.test(name)) { side = true; continue; }
+    if (!day || !head || / TM$/i.test(name)) continue;
+    const last = day.lifts.at(-1);
+    if (!name) { if (last?.kind === 'each' && last.head === head && last.row + last.rows === r) last.rows++; continue; }
+    const kind = KINDS.find(k => cols(head, 1)[k] != null); if (!kind) continue;
+    const x = { row: r, name, head, kind, side, rows: 1, tm: / TM$/i.test(cell(r - 1, 1)) }; day.lifts.push(x); byRow.set(r, x);
+  }
+  // The lifts that count: those with a training max. A program without any counts everything above Accessories.
+  list.forEach(d => { const tm = d.lifts.some(x => x.tm), top = d.lifts.some(x => !x.side); d.lifts.forEach(x => { x.main = tm ? x.tm : top ? !x.side : true; }); });
+  return read = { of: grid, weeks: starts.length, days: list.filter(d => d.lifts.length), byRow, cols };
+}
+const days = () => plan().days.map((_, i) => i + 1);
+const dayLifts = d => plan().days[d - 1]?.lifts || [];
+const tab = () => conn?.tab || '4x';
+/** One lift in one week: what the sheet asks for and what you logged, including anything still waiting to be sent. */
+function lift(row, week) {
+  const x = plan().byRow.get(row), c = plan().cols(x.head, week), v = (k, i = 0) => c[k] == null ? '' : cell(row + i, c[k]);
+  const q = queue.find(o => o.type === 'lift' && o.row === row && o.week === week && (o.tab || tab()) === tab()), many = x.kind === 'each', sets = Array.from({ length: x.rows }, (_, i) => i);
+  const used = v('notes').match(/^Used ([\d.]+) lb/), planned = many ? sets.map(i => num(v('weight', i))) : num(v('weight')), span = v('goal').match(/^(\d+)\s*[-\u2013]\s*(\d+)$/);
+  const L = {
+    ...x, planned, weight: q ? q.weight : used ? +used[1] : planned, body: /body ?weight/i.test(v('weight')), norm: many ? sets.map(i => num(v('norm', i))) : num(v('norm')) ?? (q ? q.norm : null),
+    target: x.kind === 'total' ? num(v('sum')) : num(v('target')), aim: num(v('aim')), lo: many ? x.rows : span ? +span[1] : num(v('goal')) ?? 3, hi: many ? x.rows : span ? +span[2] : num(v('goal')) ?? 3
+  };
+  const yes = v('all'), n = k => num(v(k));
+  L.got = q ? q.got || { last: q.reps } : { last: { last: n('last') }, sets: { sets: n('sets') }, rir: { sets: n('sets'), rir: n('rir') }, all: { all: /^y/i.test(yes) ? 'yes' : /^n/i.test(yes) ? 'no' : null }, good: { good: n('good') }, total: { total: n('total') }, each: { each: sets.map(i => num(v('each', i))) } }[x.kind];
+  L.done = x.kind === 'each' ? !!L.got.each?.some(r => r != null) : L.got[x.kind === 'rir' ? 'sets' : x.kind] != null;
+  L.easy = x.tm && (x.kind === 'last' ? L.target : x.kind === 'sets' || x.kind === 'rir' ? L.aim : 0) == null; // a deload has no target
+  return L;
+}
+const goalText = L => L.lo === L.hi ? String(L.lo) : `${L.lo}-${L.hi}`;
+const weightText = L => L.body ? 'Body weight' : [L.weight].flat().every(w => w == null) ? 'Pick a weight' : `${[L.weight].flat().map(w => w ?? '?').join('/')} ${each(L.name)}`;
+/** What was logged, in a few words. */
+function tally(L) {
+  const w = L.body ? 'BW' : L.weight ?? '?', g = L.got, x = `${w} \u00d7 ${L.norm ?? '?'}`;
+  switch (L.kind) {
+    case 'last': return `${w} \u00d7 ${g.last}`;
+    case 'sets': return `${x}, ${some(g.sets, 'set')}`;
+    case 'rir': return `${x}, ${some(g.sets, 'set')}${g.rir != null ? `, ${g.rir} left` : ''}`;
+    case 'all': return `${x}, ${g.all === 'yes' ? 'all sets' : 'not all sets'}`;
+    case 'good': return `${x}, ${g.good} of ${some(L.lo, 'set')}`;
+    case 'total': return `${w}, ${some(g.total, 'rep')}`;
+    default: return g.each.map((r, i) => `${nth(L.weight, i) ?? '?'} \u00d7 ${r ?? 0}`).join(', ');
+  }
+}
+/** How far past the target (or short of it), counted the way this program counts. */
+function margin(L) {
+  const g = L.got;
+  if (!L.done || L.easy) return null;
+  if (L.kind === 'last') return L.target == null ? null : g.last - L.target;
+  if (L.kind === 'rir') return L.aim == null || g.rir == null ? null : g.rir - L.aim;
+  if (L.kind === 'sets') return L.aim == null ? null : g.sets < L.lo ? g.sets - L.lo : Math.max(0, g.sets - L.hi);
+  if (L.kind === 'good') return g.good - L.lo;
+  if (L.kind === 'total') return L.target == null ? null : g.total - L.target;
+  return null;
 }
 const mains = (w, d) => dayLifts(d).filter(x => x.main).map(x => lift(x.row, w));
-const complete = (w, d) => { const m = mains(w, d); return m.length > 0 && m.every(x => x.done != null); };
+const complete = (w, d) => { const m = mains(w, d); return m.length > 0 && m.every(x => x.done); };
+const deload = w => days().some(d => mains(w, d).some(L => L.easy));
 function nextUp() {
-  let last = null;
-  for (let w = 1; w <= WEEKS; w++) for (let d = 1; d <= 4; d++) if (mains(w, d).some(x => x.done != null)) last = [w, d];
+  let last = null; const D = days(), W = plan().weeks;
+  for (let w = 1; w <= W; w++) for (const d of D) if (mains(w, d).some(x => x.done)) last = [w, d];
   if (!last) return [1, 1];
   if (!complete(...last)) return last;
-  if (last[1] < 4) return [last[0], last[1] + 1];
-  return last[0] < WEEKS ? [last[0] + 1, 1] : null;
+  if (last[1] < D.length) return [last[0], last[1] + 1];
+  return last[0] < W ? [last[0] + 1, 1] : null;
 }
-function verdict(L, reps) {
-  if (L.target == null) return { ok: true, t: 'Deload done' };
-  const d = reps - L.target;
-  if (!L.main) return d >= 0 ? { ok: true, t: `${reps} reps. Go up in weight next time.`, up: true } : { ok: true, t: `${reps} reps logged` };
-  const c = d <= -2 ? -5 : d === -1 ? -2 : d >= 5 ? 3 : d * 0.5;
-  if (d === 0) return { ok: true, t: `${reps} reps. Right on target.` };
-  return d > 0 ? { ok: true, t: `${reps} reps. Beat it by ${d}, max up ${c}%.` } : { ok: false, t: `${reps} reps. ${-d} short, max down ${-c}%.` };
+/** What to say about a logged lift. The sheet does the math; this only says which way it will go. */
+function verdict(L) {
+  const d = margin(L), g = L.got, up = 'Your max goes up.', down = 'Your max comes down.';
+  if (L.easy) return { ok: true, t: 'Deload done.' };
+  if (L.kind === 'all') return g.all === 'yes' ? { ok: true, hit: true, t: 'All sets done. It gets harder next time.' } : { ok: false, t: 'Same again next time.' };
+  if (L.kind === 'good') return d >= 0 ? { ok: true, hit: true, t: 'All sets done. More weight next time.' } : { ok: false, t: 'Same weight next time.' };
+  if (L.kind === 'total') return d == null ? { ok: true, t: 'Logged.' } : d >= 0 ? { ok: true, hit: true, t: 'Goal met. More weight next time.' } : { ok: false, t: `${-d} short. Same weight next time.` };
+  if (L.kind === 'each') { const n = g.each.filter((r, i) => r >= nth(L.norm, i)).length; return n === L.rows ? { ok: true, hit: true, t: 'Every set done. More weight next time.' } : { ok: n > 0, t: n ? `${n} of ${some(L.rows, 'set')} go up next time.` : 'Same weights next time.' }; }
+  if (L.kind === 'rir' && L.tm && g.sets < L.lo) return { ok: false, t: `${some(L.lo - g.sets, 'set')} short. ${down}` };
+  if (d == null) return { ok: true, t: 'Logged.' };
+  if (!L.tm) return L.kind === 'last' && d >= 0 ? { ok: true, hit: true, t: 'Go up in weight next time.' } : { ok: true, t: 'Logged.' };
+  if (L.kind === 'sets') return d < 0 ? { ok: false, t: `${some(-d, 'set')} short. ${down}` } : d ? { ok: true, hit: true, t: `${some(d, 'set')} past the goal. ${up}` } : { ok: true, hit: true, t: 'Right on goal.' };
+  if (L.kind === 'rir') return d < 0 ? { ok: false, t: `Harder than planned. ${down}` } : d ? { ok: true, hit: true, t: `${d} more left than planned. ${up}` } : { ok: true, hit: true, t: 'Right on target.' };
+  return d < 0 ? { ok: false, t: `${-d} short. ${down}` } : d ? { ok: true, hit: true, t: `Beat it by ${d}. ${up}` } : { ok: true, hit: true, t: 'Right on target.' };
 }
+/** Turns the reps of every set into what this program wants written in the sheet. */
+function outcome(L, reps, left) {
+  const full = reps.filter((r, i) => r >= (nth(L.norm, i) ?? 0)).length;
+  return { last: { last: reps.at(-1) }, sets: { sets: full }, rir: left == null ? { sets: full } : { sets: full, rir: left }, all: { all: full >= L.lo ? 'yes' : 'no' }, good: { good: full }, total: { total: reps.reduce((a, b) => a + b, 0) }, each: { each: Array.from({ length: L.rows }, (_, i) => reps[i] ?? 0) } }[L.kind];
+}
+
+/* ---------- the dated log ---------- */
+const logId = (t, week, row) => `${t || '4x'} ${week}-${row}`;
+/** Adds one saved lift to the log. A correction keeps the day it was lifted. */
+function putLog(rows, o) {
+  const id = logId(o.tab, o.week, o.row), old = rows.find(r => r[0] === id);
+  return [...rows.filter(r => r !== old), [id, o.fix && old ? old[1] : o.at, o.week, o.day, o.name, o.body ? 'BW' : Array.isArray(o.weight) ? o.weight.map(w => w ?? '?').join(', ') : o.weight ?? '', o.sets.join(', ')]];
+}
+const addLifts = (rows, ops) => ops.filter(o => o.type === 'lift').reduce((a, o) => putLog(a, o), rows);
+const logNow = () => addLifts(log, queue);
 
 /* ---------- talking to the sheet ---------- */
 async function sync() {
   if (!conn || syncing) return;
   if (conn.demo) return demoSync();
   syncing = true; paintSync();
-  const sent = queue.slice();
+  const sent = queue.slice(), asked = conn;
   try {
     const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 30000);
     let res;
     // No custom headers: Apps Script only accepts "simple" cross-site requests.
-    try { res = await fetch(conn.url, { method: 'POST', body: JSON.stringify({ key: conn.key, ops: sent }), signal: ctl.signal }); }
+    try { res = await fetch(conn.url, { method: 'POST', body: JSON.stringify({ key: conn.key, tab: conn.tab, ops: sent }), signal: ctl.signal }); }
     finally { clearTimeout(t); }
     const text = await res.text(); let j;
     try { j = JSON.parse(text); } catch { throw { code: 'deploy' }; }
     if (!j.ok) throw { code: j.code, message: j.message };
     const was = queue.length;
-    queue = queue.filter(o => !sent.includes(o)); LS.set('queue', queue);
-    grid = j.grid; cardio = j.cardio; LS.set('grid', grid); LS.set('cardio', cardio);
+    refused = (j.bad || []).map(b => ({ op: sent[b.i], message: b.message })).filter(b => queue.includes(b.op));
+    queue = queue.filter(o => !sent.includes(o) || refused.some(b => b.op === o)); LS.set('queue', queue);
+    if (conn !== asked) { syncing = false; return sync(); } // you picked another tab or sheet while this was on its way
+    tabs = j.tabs || []; LS.set('tabs', tabs);
+    // With one training tab there is nothing to choose. With more, you are asked once.
+    const mine = tabs.length === 1 ? tabs[0].name : tabs.some(t => t.name === conn.tab) ? conn.tab : undefined;
+    if (mine !== conn.tab) { conn = { ...conn, tab: mine }; LS.set('conn', conn); if (mine) S = S && S.tab !== mine ? null : S; }
+    // An older script does not send the log, so this phone keeps its own.
+    grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
     problem = '';
     syncing = false;
     if (queue.length && queue.length !== was) return sync();
   } catch (e) {
     problem = e.code === 'key' ? 'The key does not match. Check it in Settings.'
       : e.code === 'deploy' ? 'Google did not accept the request. Check that the script is deployed with access set to Anyone.'
+      : e.code === 'plan' ? e.message
       : e.code === 'error' ? 'The sheet refused an entry: ' + e.message
       : 'offline';
   }
   syncing = false;
-  if (view === 'home' || view === 'done') draw(); else paintSync();
+  loadMoves(); repaint();
 }
-/** Sample plan for people who have not connected a spreadsheet. Nothing leaves the phone. */
-function demoGrid() {
-  const G = Array.from({ length: 49 }, () => Array(148).fill('')), pct = [.7, .75, .8, .72, .78, .82, .6];
+const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress') draw(); else paintSync(); };
+/** Sample plan and five and a half weeks of made-up training, for people who have not connected a spreadsheet. Nothing leaves the phone. */
+function demoStart() {
+  const G = Array.from({ length: 49 }, () => Array(148).fill('')), over = [1, 2, 0, 3, -1, 2], WEEKS = 21, TRAIN = [0, 1, 3, 4];
+  const shift = d => d <= -2 ? -5 : d === -1 ? -2 : d >= 5 ? 3 : d * 0.5; // the template's own percentages
+  for (let w = 0; w < WEEKS; w++) { G[0][1 + w * 7] = 'Week ' + (w + 1); ['Weight', 'Reps per normal set', 'Rep out target', 'Set goal', 'Reps on last set', 'Video', 'Notes'].forEach((t, i) => { G[1][1 + w * 7 + i] = t; }); }
+  // One seven-week block: share of the max, reps in normal sets, reps to beat. Each later block is heavier for fewer reps.
+  const block = [[.7, 5, 10], [.75, 4, 8], [.8, 3, 6], [.725, 5, 9], [.775, 4, 7], [.825, 3, 5], [.6, 5, 0]], lighter = [[.6, 7, 14], [.65, 6, 12], [.7, 5, 10], [.625, 7, 13], [.675, 6, 11], [.725, 5, 9], [.5, 5, 0]];
+  // Four planned days a week from six weeks ago, with one of them missed.
+  const from = addDays(monday(new Date()), -42), days = Array.from({ length: 24 }, (_, i) => addDays(from, Math.floor(i / 4) * 7 + TRAIN[i % 4])).filter((_, i) => i !== 10);
+  log = [];
   const put = (r, name, max, sets, acc) => {
+    const day = r < 16 ? 1 : r < 29 ? 2 : r < 40 ? 3 : 4; let tm = max;
     G[r - 1][0] = name; if (!acc) G[r - 2][0] = name + ' TM';
     for (let w = 0; w < WEEKS; w++) {
-      const c = 1 + w * 7, dl = w % 7 === 6, p = pct[w % 7] + (dl ? 0 : Math.floor(w / 7) * .04) - (sets === 4 ? .1 : 0), reps = acc ? 10 : Math.max(2, Math.round((.95 - p) * 22));
-      G[r - 1][c] = String(acc ? max : Math.round(max * p / 5) * 5); G[r - 1][c + 1] = String(reps); G[r - 1][c + 2] = dl && !acc ? 'n/a' : String(acc ? 15 : reps * 2); G[r - 1][c + 3] = String(sets);
+      const c = 1 + w * 7, dl = w % 7 === 6, later = dl ? 0 : Math.floor(w / 7), [p, n, aim] = (sets === 4 ? lighter : block)[w % 7];
+      const reps = acc ? 10 : Math.max(1, n - later), weight = acc ? max : Math.round(tm * (p + later * .05) / 5) * 5, target = acc ? 15 : Math.max(1, aim - later * 2), when = days[w * 4 + day - 1];
+      G[r - 1][c] = String(weight); G[r - 1][c + 1] = String(reps); G[r - 1][c + 2] = dl && !acc ? 'n/a' : String(target); G[r - 1][c + 3] = String(sets);
+      if (!acc) G[r - 2][c] = tm.toFixed(2);
+      if (!when) continue;
+      const got = acc ? 11 + (w + r) % 4 : target + over[(w + r) % 6];
+      G[r - 1][c + 4] = String(got);
+      log.push([logId('4x', w + 1, r), when.getTime() + (17 * 60 + r) * 6e4, w + 1, day, name, weight, [...Array(sets - 1).fill(reps), got].join(', ')]);
+      if (!acc) tm *= 1 + shift(got - target) / 100;
     }
   };
   [[3, 1], [16, 2], [29, 3], [40, 4]].forEach(([r, d]) => { G[r - 1][0] = 'Day ' + d; });
@@ -127,68 +264,90 @@ function demoGrid() {
   put(18, 'Bench Press', 185, 5); put(20, 'Leg Press', 300, 4); put(23, 'Pull-downs', 100, 3, 1); put(25, 'Calf Raises', 90, 3, 1);
   put(31, 'Deadlift', 275, 5); put(33, 'Incline Press', 145, 4); put(36, 'Leg Curls', 80, 3, 1); put(37, 'Tricep Pushdown', 50, 3, 1);
   put(42, 'OHP', 115, 5); put(44, 'Hack Squat', 180, 4); put(47, 'Face Pulls', 40, 3, 1); put(48, 'Leg Raises', 0, 3, 1);
-  return G;
+  grid = G;
+  cardio = [2, 9, 12, 16, 30, 33, 37].map((n, i) => [iso(addDays(from, n)), i % 3 === 2 ? 'Bike' : 'Run', String(24 + i * 2)]);
 }
 function demoSync() {
-  if (!grid.length) grid = demoGrid();
+  if (!days().length || !log.length) demoStart();
   queue.forEach(o => {
     if (o.type === 'cardio') { cardio.push([o.date, o.kind, String(o.minutes)]); return; }
-    const c = 1 + (o.week - 1) * 7, R = grid[o.row - 1]; R[c] = String(o.weight); R[c + 4] = String(o.reps);
+    const c = 1 + (o.week - 1) * 7, R = grid[o.row - 1]; R[c] = String(o.weight); R[c + 4] = String(o.got.last);
   });
+  log = addLifts(log, queue); LS.set('log', log);
   queue = []; LS.set('queue', queue); LS.set('grid', grid); LS.set('cardio', cardio); problem = '';
-  if (view === 'home' || view === 'done') draw(); else paintSync();
+  loadMoves(); repaint();
 }
 function save(op) {
-  queue = queue.filter(o => !(op.type === 'lift' && o.type === 'lift' && o.row === op.row && o.week === op.week));
+  const mine = o => op.type === 'lift' && o.type === 'lift' && o.row === op.row && o.week === op.week && o.tab === op.tab, held = queue.find(mine);
+  if (held && op.fix) op = { ...op, at: held.at, fix: held.fix }; // corrected before it ever reached the sheet
+  queue = queue.filter(o => !mine(o));
   queue.push(op); LS.set('queue', queue); sync();
 }
-const syncText = () => conn?.demo ? 'Demo. Nothing is saved to a sheet.' : syncing ? 'Saving to your sheet' : queue.length ? `${queue.length} saved on this phone, waiting for signal` : problem === 'offline' ? 'Offline. Your plan is ready to go.' : problem ? '' : 'Up to date with your sheet';
+const syncText = () => conn?.demo ? 'Demo. Nothing is saved to a sheet.' : syncing ? 'Saving to your sheet' : queue.length > refused.length ? `${queue.length} saved on this phone, waiting for signal` : problem === 'offline' ? 'Offline. Your plan is ready to go.' : problem ? '' : 'Up to date with your sheet';
 function paintSync() { const e = document.getElementById('sync'); if (e) e.textContent = syncText(); }
 
 /* ---------- session engine ---------- */
 function start(week, day) {
-  const L = dayLifts(day).map(x => lift(x.row, week));
-  const todo = L.filter(x => x.done == null);
+  const L = dayLifts(day).map(x => lift(x.row, week)), todo = L.filter(x => !x.done);
   if (!todo.length) return;
-  S = { week, day, began: Date.now(), order: L.map(x => x.row).filter(r => todo.some(x => x.row === r)), at: 0, step: 0, phase: 'set', wt: {}, reps: {}, results: [], all: todo.length };
-  todo.forEach(x => { S.wt[x.row] = x.weight; S.reps[x.row] = []; });
+  S = { v: 2, tab: tab(), week, day, began: Date.now(), order: todo.map(x => x.row), at: 0, step: 0, phase: 'set', wt: {}, norm: {}, reps: {}, results: [], all: todo.length };
+  todo.forEach(x => { S.wt[x.row] = x.weight; S.norm[x.row] = x.norm; S.reps[x.row] = []; });
   past = []; unlockAudio(); keep(); view = 'session'; draw();
 }
+/** Anything the sheet refused, with a way to let it go. */
+const warning = () => refused.length ? h('div', { class: 'warn', role: 'alert' }, `The sheet did not take ${refused[0].op.name || refused[0].op.kind}. ${refused[0].message}.`, h('button', { class: 'link', tap: () => { const o = refused[0].op; refused = refused.filter(b => b.op !== o); queue = queue.filter(q => q !== o); LS.set('queue', queue); draw(); } }, 'Discard this entry'))
+  : problem && problem !== 'offline' ? h('p', { class: 'warn', role: 'alert' }, problem) : null;
 const keep = () => LS.set('session', S);
 const cur = () => lift(S.order[S.at], S.week);
 function warmups(L) {
-  if (!CORE.test(L.name) || L.target == null) return [];
-  const w = S.wt[L.row], r = x => Math.max(45, Math.round(x / 5) * 5);
+  const w = S.wt[L.row]; if (!CORE.test(L.name) || !L.tm || L.easy || typeof w !== 'number') return [];
+  const r = x => Math.max(45, Math.round(x / 5) * 5);
   const list = [[45, 10], [r(w * .5), 5], [r(w * .7), 3], [r(w * .85), 1]];
   return list.filter((x, i) => x[0] < w && (i === 0 || x[0] > list[i - 1][0]));
 }
-/** Everything the screen needs to know about one step of one lift. */
+/**
+ * Everything the screen needs to know about one step of one lift. Kinds of set:
+ * warm, work (a set number of reps), out (last set, as many as you can), open (keep doing sets until the RIR cutoff), fail (every set to failure)
+ */
 function stepOf(i, step) {
   const L = lift(S.order[i], S.week), warm = warmups(L), n = step - warm.length;
   if (n < 0) return { L, kind: 'warm', n: step + 1, of: warm.length, weight: warm[step][0], reps: warm[step][1] };
-  const last = n === L.sets - 1;
-  return { L, kind: last && L.target != null ? 'out' : 'work', n: n + 1, of: L.sets, last, weight: S.wt[L.row], reps: last && L.target != null ? L.target : L.norm };
+  const open = L.kind === 'sets' && L.aim != null, of = open ? Math.max(L.hi, n + 1) : L.lo, last = !open && n >= of - 1;
+  const kind = open ? 'open' : L.kind === 'total' ? 'fail' : L.kind === 'last' && last && L.target != null ? 'out' : 'work';
+  return { L, kind, n: n + 1, of, last, weight: nth(S.wt[L.row], n), reps: kind === 'out' ? L.target : kind === 'fail' ? Math.max(0, (L.target ?? 0) - S.reps[L.row].reduce((a, b) => a + b, 0)) : nth(S.norm[L.row], n) };
 }
 const now = () => stepOf(S.at, S.step);
 function remember() { past.push(JSON.stringify(S)); if (past.length > 40) past.shift(); }
 function back() { if (past.length) { S = JSON.parse(past.pop()); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
 function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name) ? rests.main : p.L.main ? rests.aux : rests.acc; }
 function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; }
-function doneSet(reps) {
+function doneSet(reps, stop) {
   remember(); unlockAudio();
-  const p = now();
-  if (p.kind === 'out') { S.phase = 'count'; S.entry = p.L.target; keep(); return draw(); }
-  if (p.kind === 'work') S.reps[p.L.row].push(reps);
-  if (p.kind === 'work') hit();
-  if (p.last) return finishLift(p, reps, true);
+  const p = now(), row = p.L.row;
+  if (p.kind === 'out' || p.kind === 'fail') { S.phase = 'count'; S.entry = p.kind === 'out' ? p.L.target : S.reps[row].at(-1) ?? Math.ceil((p.L.target ?? 30) / p.L.lo); keep(); return draw(); }
+  if (p.kind !== 'warm') { S.reps[row].push(reps); hit(); }
+  if (p.last || stop) return endLift(p);
   S.step++; rest(restFor(p)); keep(); draw();
 }
-function finishLift(p, reps, already) {
-  const L = p.L; if (!already) S.reps[L.row].push(reps);
-  const v = verdict(L, reps);
-  S.results = S.results.filter(r => r.row !== L.row); S.results.push({ row: L.row, name: L.name, weight: S.wt[L.row], reps, t: v.t, ok: v.ok });
-  save({ type: 'lift', week: S.week, day: S.day, row: L.row, name: L.name, weight: S.wt[L.row], reps, sets: S.reps[L.row], at: Date.now() });
-  if (L.target != null && reps >= L.target) sparks(L.main ? 90 : 40);
+/** Some programs also ask how many reps you had left. */
+function endLift(p) {
+  if (p.L.kind === 'rir' && p.L.aim != null) { S.phase = 'left'; S.entry = p.L.aim; keep(); return draw(); }
+  finishLift(p);
+}
+/** A number from the counting screen: reps of the last set, or reps you had left. */
+function counted(p, n) {
+  if (S.phase === 'left') return finishLift(p, n);
+  S.reps[p.L.row].push(n);
+  if (p.last) return finishLift(p);
+  S.step++; rest(restFor(p)); keep(); draw();
+}
+function finishLift(p, left) {
+  const row = p.L.row, sets = S.reps[row], L = { ...p.L, weight: S.wt[row], norm: S.norm[row], done: true };
+  L.got = outcome(L, sets, left);
+  const v = verdict(L);
+  S.results = S.results.filter(r => r.row !== row); S.results.push({ row, name: L.name, say: tally(L), t: v.t, ok: v.ok });
+  save({ type: 'lift', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, weight: L.weight, norm: L.norm, goal: sets.length, got: L.got, reps: sets.at(-1), sets, at: Date.now() });
+  if (v.hit) sparks(L.main ? 90 : 40);
   S.at++; S.step = 0;
   if (S.at >= S.order.length) return finish();
   rest(restFor(p), v); keep(); draw();
@@ -210,6 +369,154 @@ function chime() {
   try { navigator.vibrate?.([120, 80, 120]); } catch { /* unsupported */ }
 }
 
+/* ---------- how a lift is done ---------- */
+/* Three drawn poses per exercise, side by side in one image. Art: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0 (see moves/CREDITS.md).
+   The first pattern that fits the name wins. A name that fits none gets no picture, which is better than a wrong one. */
+const MOVES = [
+  [/leg press.*calf|calf.*leg press/, 'leg-press-calf-raise'],
+  [/seated calf/, 'seated-calf-raise'],
+  [/donkey calf/, 'donkey-calf-raise'],
+  [/(single|one) leg.*calf/, 'single-leg-calf-raise'],
+  [/calf|calve/, 'standing-calf-raise'],
+  [/front squat/, 'front-squat'],
+  [/hack squat/, 'hack-squat'],
+  [/belt squat/, 'belt-squat'],
+  [/goblet/, 'goblet-squat'],
+  [/bulgarian|rear foot elevated/, 'bulgarian-split-squat'],
+  [/split squat/, 'split-squat'],
+  [/smith.*squat/, 'smith-machine-squat'],
+  [/sissy/, 'sissy-squat'],
+  [/pistol/, 'pistol-squat'],
+  [/^(?!.*(dumbbell|body ?weight|jump|zercher|overhead|landmine|kettlebell)).*squat/, 'squat'],
+  [/(trap|hex) bar.*deadlift/, 'trap-bar-deadlift'],
+  [/(single|one) leg.*deadlift/, 'single-leg-romanian-deadlift'],
+  [/dumbbell.*(romanian|stiff)/, 'dumbbell-romanian-deadlift'],
+  [/romanian|stiff leg/, 'romanian-deadlift'],
+  [/sumo/, 'sumo-deadlift'],
+  [/(block|rack) pull/, 'rack-pull'],
+  [/^(?!.*(dumbbell|kettlebell)).*deadlift/, 'deadlift'],
+  [/good ?morning/, 'good-morning'],
+  [/hip thrust/, 'hip-thrust'],
+  [/glute bridge/, 'barbell-glute-bridge'],
+  [/pull through/, 'cable-pull-through'],
+  [/reverse hyper/, 'reverse-hyperextension'],
+  [/back extension|back raise|hyperextension/, 'back-extension'],
+  [/nordic|glute ham/, 'nordic-hamstring-curl'],
+  [/smith.*bench/, 'smith-machine-bench-press'],
+  [/(close|narrow) grip.*(bench|press)/, 'close-grip-bench-press'],
+  [/incline.*curl/, 'incline-dumbbell-curl'],
+  [/incline.*cable.*fl(y|ie)/, 'incline-cable-fly'],
+  [/^(?=.*dumbbell)(?=.*incline).*(press|bench)/, 'incline-dumbbell-press'],
+  [/^(?=.*dumbbell)(?=.*decline).*(press|bench)/, 'decline-dumbbell-press'],
+  [/^(?!.*(machine|smith)).*decline.*(press|bench)/, 'decline-bench-press'],
+  [/^(?!.*(machine|smith)).*incline.*(press|bench)/, 'incline-bench-press'],
+  [/dumbbell.*(bench|chest|floor)/, 'dumbbell-bench-press'],
+  [/chest press/, 'machine-chest-press'],
+  [/bench dip/, 'bench-dip'],
+  [/bench|spoto|floor press|board press/, 'bench-press'],
+  [/leg press/, 'leg-press'],
+  [/landmine press/, 'landmine-press'],
+  [/arnold/, 'arnold-press'],
+  [/machine.*(shoulder|overhead) press|(shoulder|overhead) press.*machine/, 'machine-shoulder-press'],
+  [/^(?=.*dumbbell)(?=.*seated).*press/, 'seated-dumbbell-press'],
+  [/dumbbell.*(overhead|shoulder|military|push) press|standing dumbbell press/, 'standing-dumbbell-press'],
+  [/push press/, 'push-press'],
+  [/(overhead|shoulder|military|strict) press/, 'overhead-press'],
+  [/upright row/, 'upright-row'],
+  [/pendlay/, 'pendlay-row'],
+  [/t ?bar/, 't-bar-row'],
+  [/chest supported|seal row/, 'chest-supported-row'],
+  [/meadow/, 'meadows-row'],
+  [/inverted|body ?weight row/, 'inverted-row'],
+  [/(single|one) arm.*cable.*row|cable.*(single|one) arm.*row/, 'single-arm-cable-row'],
+  [/dumbbell.*bent.*row|bent.*dumbbell.*row/, 'dumbbell-bent-over-row'],
+  [/dumbbell.*row|(single|one) arm.*row|kroc/, 'one-arm-dumbbell-row'],
+  [/machine.*row|row.*machine/, 'machine-row'],
+  [/(seated|cable).*row/, 'seated-row'],
+  [/(barbell|bent over|yates).*row|^row$/, 'barbell-row'],
+  [/weighted.*pull ?up/, 'weighted-pull-up'],
+  [/weighted.*chin ?up/, 'weighted-chin-up'],
+  [/assisted.*(pull|chin)/, 'assisted-pull-up'],
+  [/neutral.*(pull|chin) ?up/, 'neutral-grip-pull-up'],
+  [/chin ?up/, 'chin-up'],
+  [/pull ?up/, 'pull-up'],
+  [/straight arm|stiff arm/, 'straight-arm-pulldown'],
+  [/(close|narrow|neutral).*pull ?down/, 'close-grip-lat-pulldown'],
+  [/wide.*pull ?down/, 'wide-grip-lat-pulldown'],
+  [/pull ?down/, 'lat-pulldown'],
+  [/(rear delt|reverse).*(machine|pec)|machine.*rear delt/, 'reverse-pec-deck'],
+  [/cable.*rear delt|rear delt.*cable/, 'cable-rear-delt-fly'],
+  [/face ?pull/, 'face-pull'],
+  [/rear delt|rear raise|reverse fl(y|ie)/, 'bent-over-rear-delt-raise'],
+  [/cable.*(lateral|side)/, 'cable-lateral-raise'],
+  [/machine.*lateral|lateral.*machine/, 'machine-lateral-raise'],
+  [/(lateral|side)( delt)? raise/, 'lateral-raise'],
+  [/front raise/, 'front-raise'],
+  [/pec deck|machine fl(y|ie)|fl(y|ie)e? machine/, 'pec-deck'],
+  [/cable.*(fl(y|ie)|crossover)/, 'cable-fly'],
+  [/\bfl(y|ie)/, 'dumbbell-fly'],
+  [/push ?up/, 'push-up'],
+  [/weighted dip/, 'weighted-dip'],
+  [/\bdip\b/, 'dip'],
+  [/seated.*(leg|hamstring) curl/, 'seated-leg-curl'],
+  [/(leg|hamstring) curl/, 'lying-leg-curl'],
+  [/leg extension/, 'leg-extension'],
+  [/walking lunge/, 'walking-lunge'],
+  [/reverse lunge/, 'reverse-lunge'],
+  [/lunge/, 'forward-lunge'],
+  [/step ?up/, 'step-up'],
+  [/abduct/, 'hip-abduction-machine'],
+  [/adduct/, 'hip-adduction-machine'],
+  [/(rope|cable).*hammer/, 'rope-hammer-curl'],
+  [/hammer curl/, 'hammer-curl'],
+  [/preacher/, 'preacher-curl'],
+  [/concentration/, 'concentration-curl'],
+  [/spider/, 'spider-curl'],
+  [/wrist extension/, 'wrist-extension'],
+  [/wrist curl|forearm curl/, 'wrist-curl'],
+  [/reverse.*curl/, 'reverse-curl'],
+  [/cable.*curl/, 'cable-curl'],
+  [/(ez|barbell|bar).*curl/, 'ez-bar-curl'],
+  [/^(?!.*neck).*curl/, 'bicep-curl'],
+  [/dumbbell.*skull ?crusher/, 'dumbbell-skull-crusher'],
+  [/skull ?crusher|lying tricep|french press/, 'skull-crusher'],
+  [/rope.*(push|press) ?down/, 'rope-tricep-pushdown'],
+  [/(push|press) ?down/, 'tricep-pushdown'],
+  [/tricep.*kick ?back/, 'tricep-kickback'],
+  [/dumbbell.*(overhead|tricep).*extension/, 'dumbbell-overhead-tricep-extension'],
+  [/(overhead|tricep).*extension/, 'overhead-tricep-extension'],
+  [/dumbbell.*shrug/, 'dumbbell-shrug'],
+  [/shrug/, 'shrug'],
+  [/farmer/, 'farmer-carry'],
+  [/kettlebell swing/, 'kettlebell-swing'],
+  [/decline.*(sit ?up|crunch)/, 'decline-sit-up'],
+  [/cable crunch/, 'cable-crunch'],
+  [/ab wheel|roll ?out/, 'ab-wheel'],
+  [/hanging.*knee/, 'hanging-knee-raise'],
+  [/hanging.*(leg|raise)|toe to bar/, 'hanging-leg-raise'],
+  [/captain/, 'captains-chair-knee-raise'],
+  [/leg raise/, 'lying-leg-raise'],
+  [/reverse crunch/, 'reverse-crunch'],
+  [/crunch|sit ?up/, 'crunch'],
+  [/side plank/, 'side-plank'],
+  [/plank/, 'plank'],
+  [/russian twist/, 'russian-twist'],
+  [/pallof/, 'pallof-press'],
+  [/wood ?chop/, 'cable-woodchop'],
+  [/dead ?bug/, 'dead-bug']
+];
+const plainName = n => n.toLowerCase().replace(/[-_/,.]+/g, ' ').replace(/([^s])s\b/g, '$1').replace(/\bdb\b/g, 'dumbbell').replace(/\bbb\b/g, 'barbell').replace(/\bkb\b/g, 'kettlebell').replace(/\brdl\b/g, 'romanian deadlift').replace(/\bohp\b/g, 'overhead press').trim();
+const known = new Map(), moveOf = name => { if (!known.has(name)) known.set(name, MOVES.find(m => m[0].test(plainName(name)))?.[1] ?? null); return known.get(name); };
+/** The moving picture for a lift, or null when there is none. */
+const figure = (name, where) => { const m = moveOf(name); return m && h('div', { class: 'move ' + where, role: 'img', 'aria-label': `${m.replace(/-/g, ' ')}, drawn in three poses`, style: `background-image:url(moves/${m}.webp)` }); };
+function showMove(name) {
+  const m = moveOf(name); if (!m) return;
+  openSheet(name, figure(name, 'large'), h('p', { class: 'mute by' }, `Pictured: ${m.replace(/-/g, ' ')}. Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.`), h('button', { class: 'big', tap: shut }, 'Got it'));
+}
+/** Loads the pictures for every lift in your plan, so they are there without signal. */
+const loaded = new Set();
+function loadMoves() { if (days().length) plan().days.forEach(d => d.lifts.forEach(x => { const m = moveOf(x.name); if (m && !loaded.has(m)) { loaded.add(m); new Image().src = `moves/${m}.webp`; } })); }
+
 /* ---------- pieces ---------- */
 function platesFor(w) { const out = []; let s = (w - 45) / 2; for (const p of PLATES) while (s >= p[0] - 1e-6) { out.push(p); s -= p[0]; } return out; }
 function plateText(w) {
@@ -226,10 +533,12 @@ function barbell(name, w) {
   for (const p of ps) { R(x, 55 - p[2] / 2, p[3], p[2], p[1], 3); R(x + 2, 55 - p[2] / 2 + 5, 2, p[2] - 10, '#ffffff66', 1); x += p[3] + 2; }
   return h('div', { class: 'bar' }, v, h('p', {}, plateText(w)));
 }
-const setName = p => p.kind === 'warm' ? `Warm-up ${p.n} of ${p.of}` : p.kind === 'out' ? 'Last set, all out' : `Set ${p.n} of ${p.of}`;
+const setName = p => p.kind === 'warm' ? `Warm-up ${p.n} of ${p.of}` : p.kind === 'out' ? 'Last set, all out' : p.kind === 'open' ? `Set ${p.n}, goal ${goalText(p.L)}` : `Set ${p.n} of ${p.of}`;
+/** Shrinks text that would not fit at full size. */
+const fit = (t, most) => String(t).length > most ? h('small', { class: 'long' }, String(t)) : String(t);
 function topBar() {
   const doneBefore = S.all - S.order.length, bars = h('div', { class: 'bars', role: 'img', 'aria-label': `Lift ${Math.min(S.at + 1 + doneBefore, S.all)} of ${S.all}` });
-  S.order.forEach((r, i) => { const p = i === S.at ? now() : null, w = i < S.at ? 100 : p ? Math.round(S.step / (warmups(p.L).length + p.L.sets) * 100) : 0; bars.append(h('i', {}, h('b', { style: `width:${w}%` }))); });
+  S.order.forEach((r, i) => { const p = i === S.at ? now() : null, w = i < S.at ? 100 : p ? Math.min(100, Math.round(S.step / (warmups(p.L).length + (p.kind === 'warm' ? p.L.hi : p.of)) * 100)) : 0; bars.append(h('i', {}, h('b', { style: `width:${w}%` }))); });
   return h('div', { class: 'top' }, bars, h('button', { class: 'x', 'aria-label': 'Workout menu', tap: menu }, '\u2261'));
 }
 
@@ -237,14 +546,17 @@ function topBar() {
 function draw() {
   clearInterval(ticker);
   if (S && S.phase === 'rest' && Date.now() >= S.until) { S.phase = 'set'; keep(); }
-  const f = !conn ? connect : view === 'session' && S ? session : view === 'done' && S ? done : view === 'cardio' ? cardioView : view === 'settings' ? connect : home;
+  const f = !conn ? connect : view === 'session' && S ? session : view === 'done' && S ? done : view === 'cardio' ? cardioView : view === 'progress' ? progress : view === 'settings' ? connect : home;
   const el = f(), p = f === session ? now() : null, out = p && S.phase === 'set' && p.kind === 'out';
   // Animate only when this is a different screen, not when the same one refreshes.
   const id = f === session ? [S.week, S.day, S.phase, S.order[S.at], S.step].join() : f.name + (conn ? '' : 'first') + (grid.length ? 1 : 0);
-  if (id !== shown) { el.classList.add(dir === 'bak' ? 'bak' : out ? 'slam' : 'fwd'); if (S?.phase === 'rest' && S.msg) el.classList.add('stamp'); if (out && dir !== 'bak') hit(); }
+  const same = id === shown, tops = same ? [...app.querySelectorAll('.scroll,.col')].map(e => e.scrollTop) : [], focus = same && document.activeElement?.id;
+  if (!same) { el.classList.add(dir === 'bak' ? 'bak' : out ? 'slam' : 'fwd'); if (S?.phase === 'rest' && S.msg) el.classList.add('stamp'); if (out && dir !== 'bak') hit(); }
   shown = id; dir = 'fwd';
   document.body.className = out ? 'out' : f === session && S.phase === 'rest' ? 'rest' : '';
   app.replaceChildren(el);
+  if (same) el.querySelectorAll('.scroll,.col').forEach((e, i) => { if (tops[i]) e.scrollTop = tops[i]; });
+  if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   if (f === session) hold();
 }
 
@@ -265,61 +577,92 @@ function sparks(n) {
 }
 
 /* ---------- screens ---------- */
-/** 21 weeks as a honeycomb: three blocks of seven. */
+/** The weeks as a honeycomb, seven to a row. A long program shows the three rows around this week. */
 function hive(week) {
-  const v = s$('svg', { viewBox: '0 0 330 132', 'aria-hidden': 'true' }), H = 22;
-  for (let w = 1; w <= WEEKS; w++) {
-    const row = Math.floor((w - 1) / 7), i = (w - 1) % 7, x = 24 + i * 43 + (row % 2) * 21.5, y = 26 + row * 38, dn = [1, 2, 3, 4].filter(d => complete(w, d)).length;
+  const W = plan().weeks, D = days(), rows = Math.ceil(W / 7), from = Math.max(0, Math.min(Math.floor((week - 1) / 7) - 1, rows - 3)), n = Math.min(3, rows);
+  const v = s$('svg', { viewBox: `0 0 330 ${18 + n * 38}`, 'aria-hidden': 'true' }), H = 22;
+  for (let w = from * 7 + 1; w <= Math.min(W, (from + 3) * 7); w++) {
+    const row = Math.floor((w - 1) / 7) - from, i = (w - 1) % 7, x = 24 + i * 43 + (row % 2) * 21.5, y = 26 + row * 38;
     const pts = [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(x + H * Math.cos(a)).toFixed(1)},${(y + H * Math.sin(a)).toFixed(1)}`; }).join(' ');
-    const full = dn === 4; v.append(s$('polygon', { points: pts, fill: full ? '#f6f1ed' : w === week ? '#d3152e' : '#1a1513', stroke: w === week ? '#ff6a4d' : '#5a504a', 'stroke-width': w === week ? 2.5 : 1.2, class: w === week ? 'now' : '' }));
+    const full = D.every(d => complete(w, d)); v.append(s$('polygon', { points: pts, fill: full ? '#f6f1ed' : w === week ? '#d3152e' : '#1a1513', stroke: w === week ? '#ff6a4d' : '#5a504a', 'stroke-width': w === week ? 2.5 : 1.2, class: w === week ? 'now' : '' }));
     const t = s$('text', { x, y: y + 6, 'text-anchor': 'middle', 'font-family': 'Num,Impact,sans-serif', 'font-weight': 800, 'font-size': 17, fill: full ? '#15110f' : w === week ? '#fff' : '#a39892' }); t.textContent = w; v.append(t);
   }
-  return h('button', { class: 'hive', 'aria-label': `Week ${week} of ${WEEKS}. See all days`, tap: pick }, v);
+  return h('button', { class: 'hive', 'aria-label': `Week ${week} of ${W}. See all days`, tap: pick }, v);
 }
+/** An untouched template has a tab for each number of days a week, so the app asks once which one you train from. */
+const tabName = t => /^\dx$/i.test(t.name) ? `${t.days} days a week` : t.name;
+function chooseTab(name) {
+  shut(); if (name === conn.tab) return draw();
+  conn = { ...conn, tab: name }; LS.set('conn', conn); S = null; past = []; LS.set('session', null); grid = []; LS.set('grid', grid); month = 0; view = 'home'; draw(); sync();
+}
+const tabList = () => tabs.map(t => h('button', { class: 'opt', tap: () => chooseTab(t.name) }, h('span', {}, tabName(t)), h('span', {}, t.name === conn.tab ? 'In use' : tabName(t) === t.name ? some(t.days, 'day') + ' a week' : t.name + ' tab')));
 function home() {
-  if (!grid.length) return h('div', { class: 'scr' }, h('div', { class: 'fill set' }, h('h1', {}, problem ? 'Not connected yet' : 'Getting your plan'), h('p', { class: 'mute', style: 'margin:14px 0' }, problem === 'offline' ? 'No connection. Try again when you have signal.' : problem)), problem && h('button', { class: 'big', tap: sync }, 'Try again'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
-  const live = S && S.phase !== 'end', n = live ? [S.week, S.day] : nextUp();
-  const foot = h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'cardio'; draw(); } }, 'Log cardio'), h('button', { class: 'link', tap: pick }, 'Other days'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
-  const warn = problem && problem !== 'offline' ? h('p', { class: 'warn', role: 'alert' }, problem) : null;
-  if (!n) return h('div', { class: 'scr home' }, h('div', { class: 'fill' }, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, 'All 21 weeks are logged.')), warn, foot);
+  if (tabs.length > 1 && !conn.tab) return h('div', { class: 'scr split' }, h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { style: 'font-size:56px;margin:18px 0 10px' }, 'Which plan?'), h('p', { class: 'mute', style: 'margin-bottom:16px' }, 'Your spreadsheet has more than one. Pick the one you train from. You can change it in Settings.')), h('div', { class: 'aside' }, tabList())), h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings')));
+  if (!days().length) return h('div', { class: 'scr' }, h('div', { class: 'fill set' }, h('h1', {}, problem ? 'Could not load your plan' : syncing || !grid.length ? 'Getting your plan' : 'No plan in this tab'), h('p', { class: 'mute', style: 'margin:14px 0' }, problem === 'offline' ? 'No connection. Try again when you have signal.' : problem), problem && !/^The key/.test(problem) ? h('p', { class: 'mute' }, 'Your web app URL and key are saved. You do not need to enter them again.') : null), problem && h('button', { class: 'big', tap: sync }, 'Try again'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
+  const W = plan().weeks, live = S && S.phase !== 'end', n = live ? [S.week, S.day] : nextUp();
+  const foot = h('div', { class: 'foot nav' }, h('button', { class: 'link', tap: () => { month = 0; view = 'progress'; draw(); } }, 'Progress'), h('button', { class: 'link', tap: () => { view = 'cardio'; draw(); } }, 'Cardio'), h('button', { class: 'link', tap: pick }, 'All days'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
+  const warn = warning();
+  if (!n) return h('div', { class: 'scr split home' }, h('div', { class: 'fill lead' }, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, `All ${W} weeks are logged. For another round, make a fresh copy of the spreadsheet and connect it in Settings.`)), warn, foot);
   const [w, d] = n, L = dayLifts(d).map(x => lift(x.row, w));
-  return h('div', { class: 'scr home' },
-    h('div', { class: 'fill scroll', style: 'justify-content:flex-start' },
-      hive(w), h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${WEEKS}${w % 7 === 0 ? ', deload' : ''}`),
-      h('h1', { class: 'wear' }, `Day ${d}`),
-      h('ul', { class: 'lifts' }, L.map(x => h('li', { class: x.done != null ? 'k' : '' }, h('span', {}, x.name), h('span', {}, x.done != null ? `${x.weight} \u00d7 ${x.done}` : `${x.weight ?? ''} ${each(x.name)}`))))),
+  return h('div', { class: 'scr home split' },
+    h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' },
+      h('div', { class: 'lead' }, hive(w), h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${W}${deload(w) ? ', deload' : ''}`),
+        h('h1', { class: 'wear' }, `Day ${d}`)),
+      h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: x.done ? 'k' : '' }, moveOf(x.name) ? h('button', { class: 'see', 'aria-label': `${x.name}, how to`, tap: () => showMove(x.name) }, x.name) : h('span', {}, x.name), h('span', {}, x.done ? tally(x) : weightText(x)))))),
     warn,
-    h('button', { class: 'big', tap: () => { if (live) { unlockAudio(); view = 'session'; draw(); } else start(w, d); } }, live ? 'Resume workout' : L.some(x => x.done != null) ? 'Continue workout' : 'Start workout'),
+    h('button', { class: 'big', tap: () => { if (live) { unlockAudio(); view = 'session'; draw(); } else start(w, d); } }, live ? 'Resume workout' : L.some(x => x.done) ? 'Continue workout' : 'Start workout'),
     foot, h('button', { class: 'sync', id: 'sync', tap: sync, 'aria-live': 'polite' }, syncText()));
 }
-function session() { return S.phase === 'rest' ? restView() : S.phase === 'count' ? countView() : setView(); }
+function session() { return S.phase === 'rest' ? restView() : S.phase === 'count' || S.phase === 'left' ? countView() : setView(); }
+/** Today's lifts beside the current one. Only shown where there is room for two columns. */
+function lineup() {
+  return h('div', { class: 'aside beside' }, S.phase === 'rest' ? null : figure(cur().name, 'top3'), h('h2', {}, `Week ${S.week}, day ${S.day}`), h('ul', { class: 'lifts' }, dayLifts(S.day).map(x => {
+    const L = lift(x.row, S.week), did = S.results.find(r => r.row === x.row), i = S.order.indexOf(x.row), here = i === S.at;
+    const say = did ? did.say : L.done ? tally(L) : i < 0 ? 'Skipped' : `${weightText({ ...L, weight: S.wt[x.row] })}, ${goalText(L)} sets`;
+    return h('li', { class: did || L.done ? 'k' : here ? 'here' : '', 'aria-current': here ? 'step' : null }, h('span', {}, x.name), h('span', {}, say));
+  })));
+}
+/** Puts a weight or a number of reps on the current set. A set by set lift fills the sets after it that are still empty. */
+function put(k, row, n, v) { if (Array.isArray(S[k][row])) S[k][row] = S[k][row].map((x, i) => i === n || (i > n && x == null) ? v : x); else S[k][row] = v; keep(); draw(); }
 function setView() {
-  const p = now(), { L } = p, out = p.kind === 'out'; let reps = p.reps;
+  const p = now(), { L } = p, out = p.kind === 'out', free = p.kind === 'work' || p.kind === 'open'; let reps = p.reps;
   if (out) document.body.className = 'out';
-  const prev = S.week > 1 ? lift(L.row, S.week - 1) : null;
+  const prev = S.week > 1 && (out || p.kind === 'fail') ? lift(L.row, S.week - 1) : null, needW = p.weight == null && !L.body, needR = free && reps == null;
   const dots = h('div', { class: 'dots', 'aria-hidden': 'true' }, Array.from({ length: p.of }, (_, i) => h('i', { class: i < p.n - 1 ? 'd' : i === p.n - 1 ? 'c' : '' })));
-  const repBox = p.kind === 'work'
-    ? h('button', { class: 'tap', 'aria-label': `${reps} reps. Tap to change`, tap: () => adjust('Reps you got', reps, 1, v => { reps = v; repBox.firstChild.textContent = v; go.textContent = `Done, ${v} reps`; }) }, h('b', { class: 'n wear' }, String(reps)), h('span', {}, 'reps'))
-    : h('div', {}, h('b', { class: 'n wear' }, String(reps)), h('span', {}, out ? 'to beat' : reps === 1 ? 'rep' : 'reps'));
-  const wBox = p.kind === 'warm'
-    ? h('div', {}, h('b', { class: 'n wear' }, String(p.weight)), h('span', {}, 'lb'))
-    : h('button', { class: 'tap', 'aria-label': `${p.weight} pounds. Tap to change`, tap: () => adjust('Weight', S.wt[L.row] ?? 0, 5, v => { S.wt[L.row] = v; keep(); draw(); }) }, h('b', { class: 'n wear' }, String(p.weight ?? '')), h('span', {}, each(L.name)));
-  const go = h('button', { class: 'big', tap: () => doneSet(reps) }, out ? 'Set done' : p.kind === 'warm' ? 'Done' : `Done, ${reps} reps`);
-  return h('div', { class: 'scr' + (out ? ' out' : '') }, topBar(),
-    h('div', { class: 'fill set' }, h('h1', { class: 'wear' }, L.name), h('p', { class: 'which' }, setName(p)),
-      h('div', { class: 'pair' }, wBox, repBox), barbell(L.name, p.weight), dots,
-      out && prev?.done != null ? h('p', { class: 'which' }, `Last week: ${prev.weight} \u00d7 ${prev.done}`) : null),
-    go,
-    h('div', { class: 'foot' }, h('button', { class: 'link', disabled: !past.length, tap: back }, 'Undo'),
+  const askW = () => adjust(`Weight, ${each(L.name)}`, p.weight, 5, v => put('wt', L.row, p.n - 1, v), 2000), askR = () => adjust('Reps in each set', null, 1, v => put('norm', L.row, p.n - 1, v), 200);
+  const said = () => `Done, ${some(reps, 'rep')}`, big = h('b', { class: 'n wear' }, fit(reps ?? '?', 3));
+  const repBox = needR ? h('button', { class: 'tap', 'aria-label': 'Reps. Tap to enter', tap: askR }, big, h('span', {}, 'reps'))
+    : free ? h('button', { class: 'tap', 'aria-label': `${reps} reps. Tap to change`, tap: () => adjust('Reps you got', reps, 1, v => { reps = v; big.replaceChildren(fit(v, 3)); go.textContent = said(); }, 200) }, big, h('span', {}, reps === 1 ? 'rep' : 'reps'))
+    : h('div', {}, big, h('span', {}, out ? 'to beat' : p.kind === 'fail' ? 'reps to go' : reps === 1 ? 'rep' : 'reps'));
+  const wBox = p.kind === 'warm' ? h('div', {}, h('b', { class: 'n wear' }, String(p.weight)), h('span', {}, 'lb'))
+    : L.body ? h('div', {}, h('b', { class: 'n wear' }, 'BW'), h('span', {}, 'body weight'))
+    : h('button', { class: 'tap', 'aria-label': needW ? 'Weight. Tap to enter' : `${p.weight} pounds. Tap to change`, tap: askW }, h('b', { class: 'n wear' }, fit(p.weight ?? '?', 3)), h('span', {}, each(L.name)));
+  const go = h('button', { class: 'big', tap: () => needW ? askW() : needR ? askR() : doneSet(reps) }, needW ? 'Enter weight' : needR ? 'Enter reps' : out || p.kind === 'fail' ? 'Set done' : p.kind === 'warm' ? 'Done' : said());
+  // Sets until you are close enough to failure: you decide after each one whether it was the last.
+  const open = p.kind === 'open' && !needW && !needR;
+  const stop = p.kind === 'open' ? (L.aim ? `Stop with ${L.aim} or fewer reps left` : 'Stop with no reps left') : p.kind === 'fail' ? 'As many as you can' : p.last && L.kind === 'rir' && L.aim != null ? `Aim to have ${some(L.aim, 'rep')} left` : null;
+  return h('div', { class: 'scr split sess' + (out ? ' out tip' : stop ? ' tip' : '') }, topBar(),
+    h('div', { class: 'fill set lead' }, h('h1', { class: 'wear' + (L.name.length > 16 ? ' long' : '') }, L.name), h('p', { class: 'which' }, setName(p)),
+      h('div', { class: 'pair' }, wBox, repBox), (typeof p.weight === 'number' ? barbell(L.name, p.weight) : null) || figure(L.name, 'mid'), dots,
+      stop && h('p', { class: 'which stop' }, stop),
+      prev?.done ? h('p', { class: 'which ago' }, `Last week: ${tally(prev)}`) : null),
+    open ? h('div', { class: 'two even' }, h('button', { class: 'q', tap: () => doneSet(reps, true) }, 'Last set'), go) : go, lineup(),
+    h('div', { class: 'foot' }, h('button', { class: 'link', disabled: !past.length, tap: back }, 'Undo'), moveOf(L.name) && h('button', { class: 'link', tap: () => showMove(L.name) }, 'How to'),
       p.kind === 'warm' ? h('button', { class: 'link', tap: () => { remember(); S.step = warmups(L).length; keep(); draw(); } }, 'Skip warm-up') : null));
 }
 function countView() {
-  const p = now(), n = h('b', { class: 'n wear', 'aria-live': 'polite' }, String(S.entry)), hint = h('p', { class: 'which' }), btn = h('button', { class: 'big' });
-  const paint = () => { n.textContent = S.entry; hint.textContent = verdict(p.L, S.entry).t.replace(/^\d+ reps\. ?/, '').replace(/^\d+ reps logged$/, `Target was ${p.L.target}`); btn.textContent = `Save ${S.entry} ${S.entry === 1 ? 'rep' : 'reps'}`; keep(); };
-  const bump = d => () => { S.entry = Math.min(60, Math.max(0, S.entry + d)); paint(); };
-  btn.addEventListener('click', () => { remember(); finishLift(p, S.entry); }); paint();
-  return h('div', { class: 'scr' }, topBar(), h('div', { class: 'fill set' }, h('h1', {}, 'How many did you get?'), h('p', { class: 'which' }, `${p.L.name}, ${p.weight} ${each(p.L.name)}`),
-    h('div', { class: 'adj' }, h('button', { 'aria-label': 'One less', tap: bump(-1) }, '\u2212'), n, h('button', { 'aria-label': 'One more', tap: bump(1) }, '+')), hint), btn,
+  const p = now(), { L } = p, left = S.phase === 'left', sets = S.reps[L.row], top = left ? 20 : L.kind === 'total' ? 100 : 60;
+  const n = h('b', { class: 'n wear', 'aria-live': 'polite' }, String(S.entry)), hint = h('p', { class: 'which' }), btn = h('button', { class: 'big' });
+  const paint = () => {
+    const all = left ? sets : [...sets, S.entry], end = left || p.last, sum = all.reduce((a, b) => a + b, 0), K = { ...L, weight: S.wt[L.row], norm: S.norm[L.row], done: true };
+    n.textContent = S.entry; btn.textContent = left ? `Save, ${S.entry} left` : `Save ${some(S.entry, 'rep')}`;
+    if (end) K.got = outcome(K, all, left ? S.entry : null);
+    hint.textContent = (L.kind === 'total' && L.target != null ? `${sum} of ${L.target} reps. ` : '') + (end ? verdict(K).t.replace(/^Logged\.$/, L.target != null && L.kind === 'last' ? `Target was ${L.target}` : '') : ''); keep();
+  };
+  const bump = d => () => { S.entry = Math.min(top, Math.max(0, S.entry + d)); paint(); };
+  btn.addEventListener('click', () => { remember(); counted(p, S.entry); }); paint();
+  return h('div', { class: 'scr split sess' }, topBar(), h('div', { class: 'fill set lead' }, h('h1', {}, left ? 'How many reps did you have left?' : 'How many did you get?'), h('p', { class: 'which' }, `${L.name}, ${weightText({ ...L, weight: p.weight }).toLowerCase()}`),
+    h('div', { class: 'adj' }, h('button', { 'aria-label': 'One less', tap: bump(-1) }, '\u2212'), n, h('button', { 'aria-label': 'One more', tap: bump(1) }, '+')), hint), btn, lineup(),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo')));
 }
 function restView() {
@@ -334,18 +677,18 @@ function restView() {
   };
   const tick = () => { if (paint() <= 0 && document.visibilityState === 'visible') { if (!rang) { rang = true; if (Date.now() - S.until < 5000) chime(); } go(); } };
   ticker = setInterval(tick, 200); paint();
-  const plates = BARBELL.test(p.L.name) ? plateText(p.weight) : null;
-  return h('div', { class: 'scr' }, topBar(), h('div', { class: 'fill' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t.replace(/^\d+ reps\. /, '').replace(', max', '. Max') : ''), h('div', { class: 'ring' }, v, t)),
-    h('div', { class: 'next' }, h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', {}, p.L.name), h('p', {}, `${p.weight ?? ''} ${each(p.L.name)}, ${p.kind === 'out' ? `beat ${p.reps}` : p.reps + (p.reps === 1 ? ' rep' : ' reps')}`), plates && h('p', { class: 'mute' }, plates)),
+  const plates = BARBELL.test(p.L.name) && p.weight >= 45 ? plateText(p.weight) : null, reps = p.kind === 'out' ? `beat ${p.reps}` : p.kind === 'fail' ? `${p.reps} to go` : p.reps == null ? 'pick your reps' : some(p.reps, 'rep');
+  return h('div', { class: 'scr split sess resting' }, topBar(), h('div', { class: 'fill lead' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t : ''), h('div', { class: 'ring' }, v, t)), lineup(),
+    h('div', { class: 'next' + (moveOf(p.L.name) ? ' pic' : '') }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', {}, p.L.name), h('p', {}, `${weightText({ ...p.L, weight: p.weight, body: p.L.body && p.kind !== 'warm' })}, ${reps}`), plates && h('p', { class: 'mute' }, plates)),
     h('div', { class: 'two' }, h('button', { class: 'q', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'big alt', tap: () => { unlockAudio(); go(); } }, 'Start now')),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo')));
 }
 function done() {
   const min = Math.max(1, Math.round(((S.ended || Date.now()) - S.began) / 60000)), n = nextUp();
-  return h('div', { class: 'scr home' }, h('div', { class: 'fill scroll', style: 'justify-content:flex-start' }, h('h1', { class: 'wear', style: 'margin-top:24px;flex:none' }, `Day ${S.day} done`), h('p', { class: 'mute', style: 'font-weight:600;margin-top:6px' }, `${min} min, ${S.results.length} ${S.results.length === 1 ? 'lift' : 'lifts'}`),
-    h('ul', { class: 'lifts' }, S.results.map(r => h('li', { style: 'display:block' }, h('div', { style: 'display:flex;justify-content:space-between' }, h('span', {}, r.name), h('span', {}, `${r.weight} \u00d7 ${r.reps}`)), h('p', { class: 'mute', style: 'font-weight:500;font-size:16px' }, r.t.replace(/^\d+ reps\. ?/, '').replace(/^\d+ reps logged$/, 'Logged'))))),
-    n && h('p', { class: 'mute' }, `Next: week ${n[0]}, day ${n[1]}, ${DAYNAME[n[1]]}`)),
-    problem && problem !== 'offline' ? h('p', { class: 'warn', role: 'alert' }, problem) : null,
+  return h('div', { class: 'scr home split' }, h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: 'margin-top:24px' }, `Day ${S.day} done`), h('p', { class: 'mute', style: 'font-weight:600;margin-top:6px' }, `${min} min, ${S.results.length} ${S.results.length === 1 ? 'lift' : 'lifts'}`),
+      n && h('p', { class: 'mute' }, `Next: week ${n[0]}, day ${n[1]}, ${WEEKDAY[train()[n[1] - 1]]}`)),
+    h('ul', { class: 'lifts aside' }, S.results.map(r => h('li', { style: 'display:block' }, h('div', { style: 'display:flex;justify-content:space-between' }, h('span', {}, r.name), h('span', {}, r.say)), h('p', { class: 'mute', style: 'font-weight:500;font-size:16px' }, r.t))))),
+    warning(),
     h('button', { class: 'big', tap: closeSession }, 'Finish'), h('button', { class: 'sync', id: 'sync', tap: sync, 'aria-live': 'polite' }, syncText()));
 }
 
@@ -356,26 +699,51 @@ function openSheet(title, ...kids) {
 }
 const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
 addEventListener('keydown', e => { if (e.key === 'Escape') shut(); });
-function adjust(title, val, by, cb) {
-  let v = val; const n = h('b', { class: 'n', 'aria-live': 'polite', style: 'font-size:104px;min-width:3ch' }, String(v)), b = d => () => { v = Math.max(0, v + d); n.textContent = v; };
-  openSheet(title, h('div', { class: 'adj' }, h('button', { 'aria-label': 'Less', tap: b(-by) }, '\u2212'), n, h('button', { 'aria-label': 'More', tap: b(by) }, '+')), h('button', { class: 'big', style: 'margin-top:16px', tap: () => { shut(); cb(v); } }, 'Set'));
+/** A number you can type or step up and down. With nothing to start from, the keyboard opens right away. */
+function adjust(title, val, by, cb, most = 1000) {
+  const n = h('input', { class: 'n ask', id: 'ask', inputMode: 'decimal', autocomplete: 'off', value: val ?? '', placeholder: '0', 'aria-label': title }), read = () => num(n.value);
+  const b = d => () => { n.value = Math.min(most, Math.max(0, (read() ?? 0) + d)); };
+  const set = () => { const v = read(); if (v == null || v < 0 || v > most) { n.focus(); return; } shut(); cb(by === 1 ? Math.round(v) : v); };
+  n.addEventListener('focus', () => n.select()); n.addEventListener('keydown', e => { if (e.key === 'Enter') set(); });
+  openSheet(title, h('div', { class: 'adj' }, h('button', { 'aria-label': 'Less', tap: b(-by) }, '\u2212'), n, h('button', { 'aria-label': 'More', tap: b(by) }, '+')), h('button', { class: 'big', style: 'margin-top:16px', tap: set }, 'Set'));
+  if (val == null) n.focus();
 }
 function menu() {
   const later = S.order.slice(S.at + 1).map(r => lift(r, S.week)), fresh = S.step === 0 && !S.reps[S.order[S.at]].length, opts = [];
   const go = f => () => { shut(); f(); };
-  if (fresh) later.forEach(x => opts.push(h('button', { class: 'opt', tap: go(() => { remember(); const i = S.order.indexOf(x.row); S.order.splice(i, 1); S.order.splice(S.at, 0, x.row); S.phase = 'set'; keep(); draw(); }) }, h('span', {}, `Do ${x.name} now`), h('span', {}, `${S.wt[x.row]} ${each(x.name)}`))));
+  if (fresh) later.forEach(x => opts.push(h('button', { class: 'opt', tap: go(() => { remember(); const i = S.order.indexOf(x.row); S.order.splice(i, 1); S.order.splice(S.at, 0, x.row); S.phase = 'set'; keep(); draw(); }) }, h('span', {}, `Do ${x.name} now`), h('span', {}, weightText({ ...x, weight: S.wt[x.row] })))));
   opts.push(h('button', { class: 'opt', tap: go(() => { remember(); S.order.splice(S.at, 1); S.step = 0; S.phase = 'set'; if (S.at >= S.order.length) return finish(); keep(); draw(); }) }, `Skip ${cur().name}`));
   opts.push(h('button', { class: 'opt', tap: go(() => { view = 'home'; keep(); release(); draw(); }) }, 'Pause and go home'));
   opts.push(h('button', { class: 'opt', tap: go(() => S.results.length ? finish() : closeSession()) }, S.results.length ? 'End workout here' : 'Cancel workout'));
   openSheet('Workout', ...opts);
 }
+/** True, with a way back to it, when a workout is half done. */
+function busy() {
+  if (!S || S.phase === 'end' || S.results.length + S.step === 0) return false;
+  openSheet('Finish your current workout first', h('button', { class: 'big', tap: () => { shut(); view = 'session'; draw(); } }, 'Resume it')); return true;
+}
 function pick() {
-  const n = nextUp() || [WEEKS, 4], rows = [];
-  for (let w = 1; w <= WEEKS; w++) rows.push(h('div', { class: 'days', id: 'w' + w }, h('span', { class: 'mute' }, 'Wk ' + w), [1, 2, 3, 4].map(d => { const k = complete(w, d); return h('button', { class: k ? 'k' : '', 'aria-label': `Week ${w}, day ${d}${k ? ', done' : ''}`, tap: () => { shut(); if (k) review(w, d); else if (S && S.phase !== 'end' && S.results.length + S.step > 0) openSheet('Finish your current workout first', h('button', { class: 'big', tap: () => { shut(); view = 'session'; draw(); } }, 'Resume it')); else start(w, d); } }, (k ? '\u2713 ' : '') + d); })));
+  if (!days().length) return;
+  const D = days(), W = plan().weeks, n = nextUp() || [W, D.length], rows = [];
+  for (let w = 1; w <= W; w++) rows.push(h('div', { class: 'days', id: 'w' + w, style: `grid-template-columns:52px repeat(${D.length},1fr)` }, h('span', { class: 'mute' }, 'Wk ' + w), D.map(d => { const k = complete(w, d); return h('button', { class: k ? 'k' : '', 'aria-label': `Week ${w}, day ${d}${k ? ', done' : ''}`, tap: () => { shut(); if (k) review(w, d); else if (!busy()) start(w, d); } }, (k ? '\u2713 ' : '') + d); })));
   openSheet('Pick a day', ...rows); document.getElementById('w' + n[0])?.scrollIntoView({ block: 'center' });
 }
 function review(w, d) {
-  openSheet(`Week ${w}, day ${d}`, ...dayLifts(d).map(x => { const L = lift(x.row, w); return h('button', { class: 'opt', tap: () => adjust(`${L.name}, last set`, L.done ?? L.target ?? L.norm, 1, v => { save({ type: 'lift', week: w, day: d, row: L.row, name: L.name, weight: L.weight, reps: v, sets: [v], at: Date.now() }); review(w, d); }) }, h('span', {}, L.name), h('span', {}, L.done != null ? `${L.weight} \u00d7 ${L.done}` : 'Not logged')); }), h('p', { class: 'mute', style: 'margin-top:12px' }, 'Tap a lift to fix its reps.'));
+  openSheet(`Week ${w}, day ${d}`, ...dayLifts(d).map(x => { const L = lift(x.row, w); return h('button', { class: 'opt', tap: () => fix(L, w, d) }, h('span', {}, L.name), h('span', {}, L.done ? tally(L) : 'Not logged')); }), h('p', { class: 'mute', style: 'margin-top:12px' }, 'Tap a lift to fix it.'));
+}
+/** Changes what was logged for one lift, asking for exactly what this program writes down. */
+function fix(L, w, d) {
+  const old = logNow().find(r => r[0] === logId(tab(), w, L.row))?.[6].split(',').map(Number).filter(Number.isFinite) || [], g = L.got, again = () => review(w, d);
+  const send = (got, sets) => { save({ type: 'lift', tab: tab(), body: L.body, week: w, day: d, row: L.row, name: L.name, weight: L.weight, norm: L.norm, goal: L.lo, got, reps: sets.at(-1) ?? 0, sets, at: Date.now(), fix: L.done }); again(); };
+  const done = n => Array.from({ length: n }, (_, i) => old[i] ?? nth(L.norm, i) ?? 0);
+  if (L.kind === 'last') return adjust(`${L.name}, last set`, g.last ?? L.target ?? L.norm, 1, v => send({ last: v }, [...old.slice(0, -1), v]), 100);
+  if (L.kind === 'sets' || L.kind === 'good') return adjust(`${L.name}, sets done`, g[L.kind] ?? L.lo, 1, v => send({ [L.kind]: v }, done(v)), 40);
+  if (L.kind === 'rir' && L.aim == null) return adjust(`${L.name}, sets done`, g.sets ?? L.lo, 1, v => send({ sets: v }, done(v)), 40);
+  if (L.kind === 'rir') return adjust(`${L.name}, sets done`, g.sets ?? L.lo, 1, v => adjust(`${L.name}, reps you had left`, g.rir ?? L.aim ?? 0, 1, r => send({ sets: v, rir: r }, done(v)), 20), 40);
+  if (L.kind === 'total') return adjust(`${L.name}, total reps`, g.total ?? L.target ?? 0, 1, v => send({ total: v }, old.reduce((a, b) => a + b, 0) === v ? old : [v]), 1000);
+  if (L.kind === 'all') return openSheet(`${L.name}: all sets done?`, h('button', { class: 'opt', tap: () => { shut(); send({ all: 'yes' }, done(L.lo)); } }, 'Yes, every set'), h('button', { class: 'opt', tap: () => { shut(); send({ all: 'no' }, old.length ? old : done(L.lo)); } }, 'No, I missed some'));
+  const reps = Array.from({ length: L.rows }, (_, i) => g.each[i] ?? nth(L.norm, i) ?? 0), ask = i => i < L.rows ? adjust(`${L.name}, set ${i + 1} of ${L.rows}`, reps[i], 1, v => { reps[i] = v; ask(i + 1); }, 100) : send({ each: reps }, reps);
+  ask(0);
 }
 
 /* ---------- cardio ---------- */
@@ -384,8 +752,9 @@ function cardioView() {
   const seg = (k, opts) => { const b = opts.map(o => h('button', { 'aria-pressed': String(form[k] === o), tap: () => { form[k] = o; saveForm(); b.forEach(x => x.setAttribute('aria-pressed', String(x.textContent === o))); } }, o)); return h('div', { class: 'seg' }, b); };
   const f = (k, label, mode) => { const i = h('input', { id: 'c' + k, inputMode: mode || 'text', value: form[k] ?? '', autocomplete: 'off' }); i.addEventListener('input', () => { form[k] = i.value; saveForm(); }); return h('div', {}, h('label', { for: 'c' + k }, label), i); };
   const err = h('p', { class: 'err', role: 'alert' });
-  return h('div', { class: 'scr' }, h('div', { class: 'fill scroll', style: 'justify-content:flex-start' }, h('h1', { style: 'font-size:48px;margin:10px 0 18px' }, 'Cardio'), seg('kind', ['Run', 'Bike']), h('div', { class: 'g2' }, f('minutes', 'Minutes', 'decimal'), f('miles', 'Miles', 'decimal')), h('label', {}, 'Effort'), seg('effort', ['Easy', 'Steady', 'Hard']), h('div', { class: 'g2' }, f('hr', 'Avg heart rate', 'numeric'), f('note', 'Note')),
-    h('ul', { class: 'lifts' }, [...cardio.map(r => [r[0], r[1], r[2]]), ...queue.filter(o => o.type === 'cardio').map(o => [o.date, o.kind, o.minutes])].slice(-4).reverse().map(r => h('li', {}, h('span', {}, `${r[1]}, ${r[2]} min`), h('span', {}, r[0]))))), err,
+  const recent = [...cardio.map(r => [r[0], r[1], r[2]]), ...queue.filter(o => o.type === 'cardio').map(o => [o.date, o.kind, o.minutes])].slice(-12).reverse();
+  return h('div', { class: 'scr' + (recent.length ? ' split' : '') }, h('div', { class: 'fill scroll' + (recent.length ? ' both' : ''), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { style: 'font-size:48px;margin:10px 0 18px' }, 'Cardio'), seg('kind', ['Run', 'Bike']), h('div', { class: 'g2' }, f('minutes', 'Minutes', 'decimal'), f('miles', 'Miles', 'decimal')), h('label', {}, 'Effort'), seg('effort', ['Easy', 'Steady', 'Hard']), h('div', { class: 'g2' }, f('hr', 'Avg heart rate', 'numeric'), f('note', 'Note'))),
+    h('ul', { class: 'lifts aside few' }, recent.map(r => h('li', {}, h('span', {}, `${r[1]}, ${r[2]} min`), h('span', {}, r[0]))))), err,
     h('button', { class: 'big', tap: () => {
       const m = num(form.minutes), mi = num(form.miles), hr = num(form.hr);
       if (!m || m < 1 || m > 1000) { err.textContent = 'Enter the minutes.'; return; }
@@ -395,18 +764,204 @@ function cardioView() {
     } }, 'Save'), h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back')));
 }
 
+/* ---------- progress: calendar ---------- */
+let month = 0;                        // months away from this one
+let chosen = LS.get('chart', null);   // row of the lift in the strength charts
+const lb = (name, n) => `${comma(n)} ${each(name)}`;
+
+/** What happened on each date, plus the counts at the top of the screen. */
+function ledger() {
+  const days = new Map(), at = k => days.get(k) || days.set(k, { workouts: [], cardio: [] }).get(k), groups = new Map(), perWeek = new Map();
+  const TRAIN = train(), full = plan().days.length;
+  logNow().filter(r => r[1] > 0).sort((a, b) => a[1] - b[1]).forEach(r => { const k = [r[0].replace(/ \S+$/, ''), r[2], r[3]].join(); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); });
+  // A workout belongs to the day it began, even when it runs past midnight.
+  groups.forEach(rows => {
+    const d = new Date(rows[0][1]), wk = iso(monday(d));
+    at(iso(d)).workouts.push({ week: rows[0][2], day: rows[0][3], rows }); perWeek.set(wk, (perWeek.get(wk) || 0) + 1);
+  });
+  [...cardio.map(r => ({ date: r[0], kind: r[1], minutes: r[2], miles: r[3] })), ...queue.filter(o => o.type === 'cardio')]
+    .forEach(c => { if (/^\d{4}-\d\d-\d\d$/.test(c.date)) at(c.date).cardio.push(c); });
+  const lifted = k => !!days.get(k)?.workouts.length, dates = [...days.keys()].filter(lifted).sort(), first = dates[0], missed = new Set(), now = monday(new Date());
+  const last = dates.length && !nextUp() ? monday(new Date(dates.at(-1) + 'T12:00')) : now; // nothing is missed once the program is over
+  let streak = 0;
+  if (first) for (let m = monday(new Date(first + 'T12:00')); m <= last; m = addDays(m, 7)) {
+    const due = TRAIN.map(n => iso(addDays(m, n))).filter(k => k >= first), did = perWeek.get(iso(m)) || 0, short = Math.max(0, due.length - did);
+    if (+m === +now) { if (did >= full) streak++; continue; }
+    // Training on another day that week makes up for a planned one.
+    if (short) due.filter(k => !lifted(k)).slice(-short).forEach(k => missed.add(k));
+    streak = short ? 0 : streak + 1;
+  }
+  return { days, missed, streak, first, week: perWeek.get(iso(now)) || 0 };
+}
+function calendar(D) {
+  const t = new Date(), base = new Date(t.getFullYear(), t.getMonth() + month, 1), end = new Date(base.getFullYear(), base.getMonth() + 1, 1), now = today(), over = !nextUp(), TRAIN = train(), box = h('div', { class: 'cal' });
+  ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].forEach(n => box.append(h('span', { class: 'dow' }, n)));
+  for (let d = monday(base); d < end; d = addDays(d, 1)) {
+    if (d < base) { box.append(h('span', {})); continue; }
+    const k = iso(d), on = D.days.get(k), lifted = on?.workouts.length, planned = !over && k >= now && TRAIN.includes((d.getDay() + 6) % 7) && !(+monday(d) === +monday(t) && D.week >= days().length);
+    const state = lifted ? 'lifted' : D.missed.has(k) ? 'missed' : planned ? 'planned' : '', words = [lifted && 'lifted', on?.cardio.length && 'cardio', state === 'missed' && 'missed', state === 'planned' && 'planned'].filter(Boolean).join(', ');
+    const kids = [h('b', {}, String(d.getDate())), h('i', { 'aria-hidden': 'true' }, state === 'missed' ? '\u00d7' : on?.cardio.length ? '\u25cf' : '')], cls = 'day ' + state + (k === now ? ' now' : '');
+    const label = d.toLocaleDateString('en-US', { month: 'long', day: 'numeric' }) + (words ? ', ' + words : '');
+    box.append(on ? h('button', { class: cls, id: 'd' + k, 'aria-label': label, tap: () => dayDetail(d, on) }, kids) : h('span', { class: cls, role: 'img', 'aria-label': label }, kids));
+  }
+  const go = n => () => { month += n; draw(); }, back = D.first && iso(base) > D.first;
+  const key = (cls, mark, word) => h('span', {}, h('span', { class: 'day ' + cls, 'aria-hidden': 'true' }, h('i', {}, mark)), word);
+  return h('section', { class: 'card' },
+    h('div', { class: 'mon' }, h('button', { id: 'mprev', class: 'x', 'aria-label': 'Earlier month', disabled: !back, tap: go(-1) }, '\u2039'), h('h2', { 'aria-live': 'polite' }, base.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })), h('button', { id: 'mnext', class: 'x', 'aria-label': 'Later month', disabled: month >= 1, tap: go(1) }, '\u203a')),
+    box, h('div', { class: 'keys' }, key('lifted', '', 'Lifted'), key('', '\u25cf', 'Cardio'), key('missed', '\u00d7', 'Missed'), key('planned', '', 'Planned')));
+}
+function dayDetail(d, on) {
+  openSheet(d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }),
+    ...on.workouts.flatMap(w => [h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w.week}, day ${w.day}`), h('ul', { class: 'lifts' }, w.rows.map(r => h('li', {}, h('span', {}, r[4]), h('span', {}, `${r[5]} \u00d7 ${r[6]}`.replace(/^ \u00d7 /, '')))))]),
+    on.cardio.length ? h('ul', { class: 'lifts' }, on.cardio.map(c => h('li', {}, h('span', {}, c.kind), h('span', {}, `${c.minutes} min${c.miles ? `, ${c.miles} mi` : ''}`)))) : '');
+}
+
+/* ---------- progress: charts ---------- */
+const YOU = '#d9891a', PLAN = '#4f86e8'; // checked together for color blindness on the card color
+/** Epley formula: the usual way to turn a set of several reps into a one-rep max. */
+const oneRep = (w, r) => !w || !r ? null : r === 1 ? w : w * (1 + r / 30);
+/**
+ * One lift, week by week. The line to follow depends on what the program tells us:
+ * est (estimated 1-rep max, from sets taken to a known distance from failure), max (training max), load (weight, or reps for a body weight lift)
+ */
+function story(row) {
+  const x = plan().byRow.get(row), mode = !x.tm ? 'load' : x.kind === 'sets' ? 'max' : 'est', weeks = []; let last = 0;
+  for (let w = 1; w <= plan().weeks; w++) {
+    const L = lift(row, w), g = L.got, max = x.tm ? num(cell(row - 1, plan().cols(x.head, w).weight)) : null; if (L.done) last = w;
+    const est = !L.done || L.easy ? null : x.kind === 'last' ? oneRep(L.weight, g.last) : x.kind === 'rir' && g.sets && g.rir != null ? oneRep(L.weight, L.norm + g.rir) : null;
+    const load = !L.done ? null : L.body ? L.norm : Math.max(0, ...[L.weight].flat()) || null;
+    weeks.push({ w, L, max, over: margin(L), value: mode === 'est' ? est : mode === 'max' ? (L.done ? max : null) : load });
+  }
+  return { mode, weeks, last, body: weeks[0].L.body };
+}
+/** Pounds moved in a week: weight times every rep, counting both dumbbells. */
+function volumes() {
+  const by = new Map(logNow().map(r => [r[0], r[6].split(',').map(Number)])), out = [];
+  for (let w = 1; w <= plan().weeks; w++) {
+    let sum = 0;
+    for (const d of days()) dayLifts(d).forEach(x => {
+      const L = lift(x.row, w), g = L.got, s = by.get(logId(tab(), w, x.row)); if (!L.done || !L.weight) return;
+      const n = g.sets ?? g.good ?? L.lo, reps = s?.length && (x.kind !== 'last' || s.length > 1) ? s : x.kind === 'last' ? [...Array(Math.max(0, L.lo - 1)).fill(L.norm ?? 0), g.last] : x.kind === 'total' ? [g.total] : x.kind === 'each' ? g.each : Array(n).fill(L.norm ?? 0);
+      sum += reps.reduce((a, r, i) => a + (r || 0) * (nth(L.weight, i) || 0), 0) * (each(L.name) === 'lb each' ? 2 : 1);
+    });
+    if (sum) out.push([w, sum]);
+  }
+  return out;
+}
+const nice = x => { const p = 10 ** Math.floor(Math.log10(x)); return [1, 2, 5, 10].find(k => k * p >= x - 1e-9) * p; };
+/**
+ * One chart by program week. Slide a finger or use the arrow keys to read a week.
+ * o: title, marks [{ color, dots, pts: [[week, value]] }], bar, room (least height of the scale), read(week) -> lines of [color, value, label]
+ */
+function drawPlot(o, W) {
+  const H = 176, L = 38, R = 10, T = 10, B = 24, all = o.marks.flatMap(m => m.pts.map(p => p[1])), known = [...new Set(o.marks.flatMap(m => m.pts.map(p => p[0])))].sort((a, b) => a - b);
+  const span = Math.min(plan().weeks, Math.ceil(known.at(-1) / 7) * 7), skip = span > 28 ? 14 : 7, band = (W - L - R) / span, X = w => L + (w - .5) * band;
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (o.bar) { lo = Math.min(0, lo); hi = Math.max(0, hi); }
+  if (hi - lo < o.room) { const gap = o.room - (hi - lo); hi += o.bar ? gap : gap / 2; if (!o.bar) lo -= gap / 2; }
+  const step = Math.max(1, nice((hi - lo) / 3)), y0 = Math.floor(lo / step + 1e-9) * step, y1 = Math.ceil(hi / step - 1e-9) * step, Y = v => T + (y1 - v) / (y1 - y0) * (H - T - B);
+  const v = s$('svg', { viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: 'img', 'aria-label': `${o.title}. Use the left and right arrow keys to read each week.` }), add = (tag, a, to = v) => { const e = s$(tag, a); to.append(e); return e; };
+  const label = (x, y, t, anchor) => { add('text', { x, y, 'text-anchor': anchor, class: 'tick' }).textContent = t; };
+  for (let y = y0; y <= y1 + 1e-9; y += step) { add('line', { x1: L, x2: W - R, y1: Y(y), y2: Y(y), stroke: y === 0 && o.bar ? '#6b605a' : '#ffffff1f' }); label(L - 6, Y(y) + 4, y1 >= 10000 && y ? (y / 1000) + 'K' : (o.signed && y > 0 ? '+' : '') + comma(y).replace('-', '\u2212'), 'end'); }
+  Array.from({ length: span }, (_, i) => i + 1).filter(w => span <= 7 || w === 1 || w % skip === 0).forEach(w => label(X(w), H - 6, w, 'middle'));
+  const hair = add('line', { y1: T, y2: H - B, stroke: '#ffffff66' }), bars = new Map();
+  for (const m of o.marks) {
+    if (o.bar) {
+      const w = Math.min(24, band * .62), z = Y(0);
+      m.pts.forEach(([wk, val]) => {
+        const x = X(wk) - w / 2, y = Y(val), r = Math.min(4, w / 2, Math.abs(y - z)), s = val < 0 ? -1 : 1;
+        bars.set(wk, val === 0 ? add('circle', { cx: X(wk), cy: z, r: 4, fill: m.color, stroke: '#15110f', 'stroke-width': 2 }) : add('path', { d: `M${x} ${z}V${y + r * s}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r * s}V${z}Z`, fill: m.color }));
+      });
+    } else {
+      add('path', { d: 'M' + m.pts.map(([wk, val]) => `${X(wk).toFixed(1)} ${Y(val).toFixed(1)}`).join('L'), fill: 'none', stroke: m.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+      (m.dots ? m.pts : m.pts.slice(-1)).forEach(([wk, val]) => add('circle', { cx: X(wk), cy: Y(val), r: 4.5, fill: m.color, stroke: '#15110f', 'stroke-width': 2 }));
+    }
+  }
+  const read = h('div', { class: 'read', 'aria-live': 'polite' }), rest = o.rest ?? known.at(-1); let sel = 0;
+  const show = w => {
+    if (w === sel) return; sel = w; hair.setAttribute('x1', X(w)); hair.setAttribute('x2', X(w)); hair.setAttribute('visibility', o.bar ? 'hidden' : 'visible');
+    bars.forEach((e, k) => e.setAttribute('opacity', k === w ? 1 : .55));
+    read.replaceChildren(h('span', { class: 'wk' }, 'Week ' + w), ...o.read(w).map(([color, value, name]) => h('span', {}, color ? h('i', { style: `background:${color}` }) : null, h('b', {}, value), ' ' + name)));
+  };
+  const near = e => { const r = v.getBoundingClientRect(), w = ((e.clientX - r.left) / r.width * W - L) / band + .5; show(known.reduce((a, b) => Math.abs(b - w) < Math.abs(a - w) ? b : a)); };
+  v.addEventListener('pointerdown', near); v.addEventListener('pointermove', near);
+  v.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') show(rest); });
+  v.addEventListener('keydown', e => { const n = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0; if (n) { e.preventDefault(); show(known[Math.min(known.length - 1, Math.max(0, known.indexOf(sel) + n))]); } });
+  show(rest);
+  return [read, v, h('p', { class: 'axis' }, 'Program week')];
+}
+/** Draws a chart at the width it really has, and again when that changes, such as when the phone folds or turns. */
+function plot(o) {
+  const box = h('div', { class: 'plot' }); let W = 0;
+  const fit = w => { if (w && Math.abs(w - W) > 3) { W = w; box.replaceChildren(...drawPlot(o, W)); } };
+  fit(307); new ResizeObserver(e => fit(e[0].contentRect.width)).observe(box);
+  return box;
+}
+const table = (heads, rows) => h('table', {}, h('thead', {}, h('tr', {}, heads.map(x => h('th', { scope: 'col' }, x)))), h('tbody', {}, rows.map(r => h('tr', {}, r.map(x => h('td', {}, x))))));
+const numbers = (title, heads, rows) => h('button', { class: 'link more', tap: () => openSheet(title, table(heads, rows)) }, 'Show the numbers');
+const signed = n => (n > 0 ? '+' : n < 0 ? '\u2212' : '') + comma(Math.abs(n));
+
+const mainLifts = () => days().flatMap(d => dayLifts(d).filter(x => x.main));
+const OVER = { last: ['Last set against its target', 'rep'], rir: ['Reps left against the target', 'rep'], sets: ['Sets against the goal', 'set'], good: ['Sets against the plan', 'set'], total: ['Total reps against the goal', 'rep'] };
+function strength() {
+  const big = mainLifts(), x = big.find(b => b.row === chosen) || big[0]; if (!x) return null;
+  const { mode, weeks, last, body } = story(x.row), pts = weeks.filter(w => w.value != null), at = w => weeks[w - 1], top = pts.at(-1), first = pts[0];
+  const unit = body ? 'reps' : each(x.name), what = mode === 'est' ? `${unit} estimated 1-rep max` : mode === 'max' ? `${unit} training max` : body ? 'reps in each set' : unit;
+  const now = b => { const t = story(b.row), e = t.weeks.filter(w => w.value != null).at(-1); return e ? (t.body ? some(e.value, 'rep') : lb(b.name, e.value)) : 'Not logged'; };
+  const choose = h('button', { class: 'choose', id: 'lift', 'aria-haspopup': 'dialog', tap: () => openSheet('Pick a lift', ...big.map(b => h('button', { class: 'opt', tap: () => { shut(); chosen = b.row; LS.set('chart', chosen); draw(); } }, h('span', {}, b.name), h('span', {}, now(b))))) }, h('h2', {}, x.name), h('span', {}, 'Change lift'));
+  if (!top) return h('section', { class: 'card' }, choose, h('p', { class: 'mute' }, at(1).max != null ? `Your training max is ${lb(x.name, at(1).max)}. The charts start with your first logged week.` : 'The charts start with your first logged week.'));
+  const maxes = weeks.slice(0, last + 1).filter(w => w.max != null).map(w => [w.w, w.max]), overs = weeks.filter(w => w.over != null).map(w => [w.w, w.over]), gain = top.value - first.value, val = v => v != null ? comma(v) : '\u2013';
+  const [title, one] = OVER[x.kind] || [];
+  const line = mode === 'est' ? { title: `${x.name} estimated 1-rep max and training max by week`, marks: [{ color: PLAN, pts: maxes }, { color: YOU, dots: true, pts: pts.map(w => [w.w, w.value]) }], read: w => [[YOU, val(at(w).value), 'est. max'], [PLAN, val(at(w).max), 'training max']] }
+    : mode === 'max' ? { title: `${x.name} training max by week`, marks: [{ color: YOU, dots: true, pts: maxes }], read: w => [[null, val(at(w).max), `${unit} training max`]] }
+      : { title: `${x.name} ${body ? 'reps' : 'weight'} by week`, marks: [{ color: YOU, dots: true, pts: pts.map(w => [w.w, w.value]) }], read: w => [[null, val(at(w).value), unit]] };
+  const rows = weeks.filter(w => w.L.done).reverse(), extra = mode === 'load' ? [] : mode === 'max' ? ['Training max'] : ['Est. max', 'Training max'];
+  return h('section', { class: 'card' }, choose,
+    h('p', { class: 'hero' }, h('b', { class: 'n' }, comma(top.value)), h('span', {}, what, first !== top ? h('br') : null, first !== top ? `${gain ? signed(gain) : 'No change'} since week ${first.w}` : null)),
+    h('h3', {}, mode === 'est' ? 'Strength' : mode === 'max' ? 'Training max' : body ? 'Reps' : 'Weight'), plot({ ...line, room: body ? 4 : 20, rest: top.w }),
+    title && overs.length ? h('h3', {}, title) : null,
+    title && overs.length ? plot({ title: `${x.name}: ${title.toLowerCase()} by week`, bar: true, signed: true, room: 3, marks: [{ color: YOU, pts: overs }], read: w => { const d = at(w).over; return [[null, d ? signed(d) : 'On target', d ? (Math.abs(d) === 1 ? one : one + 's') : ''], [null, tally(at(w).L), '']]; } }) : null,
+    numbers(x.name, ['Week', 'Logged', ...extra], rows.map(w => [String(w.w), tally(w.L), ...(mode === 'est' ? [w.L.easy ? 'Deload' : val(w.value)] : []), ...(mode === 'load' ? [] : [val(w.max)])])));
+}
+function volume() {
+  const v = volumes(), easy = Array.from({ length: plan().weeks }, (_, i) => i + 1).filter(deload); if (!v.length) return null;
+  return h('section', { class: 'card' }, h('h2', {}, 'Weekly volume'), h('p', { class: 'mute' }, 'Total pounds lifted, all lifts.' + (easy.length > 1 ? ` Weeks ${easy.slice(0, -1).join(', ')} and ${easy.at(-1)} are deloads, so they drop.` : easy.length ? ` Week ${easy[0]} is a deload, so it drops.` : '')),
+    plot({ title: 'Pounds lifted by week', bar: true, room: 3, marks: [{ color: YOU, pts: v }], read: w => [[null, comma(v.find(p => p[0] === w)[1]), 'lb lifted']] }),
+    numbers('Weekly volume', ['Week', 'Pounds lifted'], v.slice().reverse().map(([w, n]) => [String(w), comma(n)])));
+}
+function records() {
+  const best = mainLifts().map(x => [x, story(x.row).weeks.filter(w => w.value != null).reduce((a, b) => !a || b.value > a.value ? b : a, null)]).filter(r => r[1]);
+  return best.length ? h('section', { class: 'card' }, h('h2', {}, 'Best sets'), h('ul', { class: 'lifts' }, best.map(([x, b]) => h('li', {}, h('span', {}, x.name), h('span', {}, `${tally(b.L)}, week ${b.w}`))))) : null;
+}
+function progress() {
+  const D = ledger(), tile = (n, of, word) => h('div', {}, h('b', { class: 'n' }, String(n), of ? h('small', {}, of) : null), h('span', {}, word));
+  return h('div', { class: 'scr roomy' }, h('div', { class: 'fill scroll prog', style: 'justify-content:flex-start' }, h('div', { class: 'col' }, h('h1', { class: 'wear' }, 'Progress'),
+    conn?.demo ? h('p', { class: 'mute', style: 'margin-bottom:12px' }, 'Sample data. Connect your spreadsheet to see your own.') : null,
+    h('div', { class: 'tiles' }, tile(D.week, ` of ${days().length}`, 'this week'), tile(D.streak, '', D.streak === 1 ? 'full week in a row' : 'full weeks in a row'), tile(D.missed.size, '', 'missed so far')),
+    calendar(D)), h('div', { class: 'col' }, days().length ? [strength(), volume(), records()] : null)),
+    h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back')));
+}
+
 /* ---------- settings and first connection ---------- */
 function connect() {
   const first = !conn, demo = conn?.demo, u = h('input', { id: 'u', type: 'url', value: conn?.url || '', placeholder: 'https://script.google.com/macros/s/.../exec', autocomplete: 'off', autocapitalize: 'off', spellcheck: false }), k = h('input', { id: 'k', type: 'password', value: conn?.key || '', autocomplete: 'off' }), err = h('p', { class: 'err', role: 'alert', style: 'font-size:17px;margin-top:12px' });
   const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); }) }, h('span', {}, label), val); });
-  return h('div', { class: 'scr' }, h('div', { class: 'fill scroll', style: 'justify-content:flex-start' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own strength spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? null : h('div', { style: 'margin-top:14px' }, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R)),
+  const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
+    : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
+  let sure = false;
+  return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
+    // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
+    first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
     h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }
       if (key.length < 20) { err.textContent = 'Paste the whole key from the Execution log.'; return; }
-      if (demo) { grid = []; cardio = []; queue = []; S = null; past = []; ['grid', 'cardio', 'queue', 'session'].forEach(k => localStorage.removeItem('lift.' + k)); }
-      conn = { url, key }; LS.set('conn', conn); problem = ''; view = 'home'; draw(); sync();
+      const other = !!conn && (demo || url !== conn.url), next = other || !conn?.tab ? { url, key } : { url, key, tab: conn.tab };
+      if (other && !demo && queue.length && !sure) { sure = true; err.textContent = `${some(queue.length, 'entry', 'entries')} did not reach your current spreadsheet yet. Tap Save again to switch and lose ${queue.length === 1 ? 'it' : 'them'}.`; return; }
+      if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; chosen = null; month = 0; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }
 
@@ -418,6 +973,6 @@ document.addEventListener('visibilitychange', () => {
 });
 addEventListener('online', sync);
 if (S) view = S.phase === 'end' ? 'done' : 'session';
-draw(); sync();
+draw(); loadMoves(); sync();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.().catch(() => {});
