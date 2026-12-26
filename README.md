@@ -42,11 +42,21 @@ The drawings come from [Workout Guide](https://github.com/bryllim/workout-guide)
 
 Folded, the app shows one column. Open flat or turned sideways it shows two, with nothing important across the crease: the current set on the left, the exercise and the day's lifts on the right. Open and upright, the rest timer sits above the crease and its buttons below.
 
+## Which workout comes up
+
+The home screen follows the day of the week. In a four-day plan, Day 1 is Monday, Day 2 Tuesday, Day 3 Thursday and Day 4 Friday.
+
+- On a training day you get that day's workout.
+- On a day off you get the latest one you still have to do from this week. If there is none, you get the next one planned.
+- Tap **Change** under the day to pick another. Your pick lasts until you start it or the day ends.
+
+Each training day keeps its own place in the program, so a missed workout is not skipped. If you miss Tuesday in week 3, the next Tuesday is still week 3. To skip ahead, start the later week from **All days**.
+
 ## Progress
 
 Tap **Progress** on the home screen for a training calendar, strength charts by week, last sets against their targets, weekly volume and best sets. The dates come from the Sets and Cardio tabs in your sheet.
 
-- Planned days follow the number of training days in your plan. For four days they are Monday, Tuesday, Thursday and Friday. Training on another day in the same week makes up for one, so it does not count as missed.
+- Planned days follow the number of training days in your plan. For four days they are Monday, Tuesday, Thursday and Friday. Training on another day in the same week, or up to two days before, makes up for one, so it does not count as missed. On a day off, a workout you still have to do from this week shows as planned for today.
 - Estimated 1-rep max uses the Epley formula: weight x (1 + reps / 30).
 
 ## Updating the script

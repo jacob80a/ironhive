@@ -106,6 +106,8 @@ button.tap{background:#ffffff14}
 .hive .now{animation:hot 1.3s ease-in-out infinite alternate}
 @keyframes hot{from{fill:#8e1322}to{fill:#ff3b2f}}
 .home h1{font-size:clamp(76px,24vw,104px);line-height:.86}
+.when{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 10px;min-height:44px;padding:10px 0 0;font-weight:600;text-align:start}.when u{color:var(--mute);text-underline-offset:3px}
+.opt small{display:block;color:var(--mute);font-size:15px;font-weight:500}
 .lifts{list-style:none;margin:16px 0;padding:0}
 .lifts li{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #ffffff24;font-size:18px;font-weight:600}
 .lifts li span:last-child{color:var(--mute);text-align:end;font-weight:500}
@@ -324,6 +326,7 @@ th:first-child,td:first-child{text-align:start;padding-left:0}
 .next h2{font-size:22px}
 .say{font-size:22px;min-height:0;margin-bottom:4px}
 .hive{margin:0 0 4px}
+.home .hive svg{max-height:21vh}.home .lead{padding-bottom:0}.when{min-height:36px;padding-top:4px;font-size:15px;column-gap:8px}
 }
 /* a phone held sideways in Safari with its tab bar showing: very little height left */
 @media (min-width:560px) and (max-height:340px){
