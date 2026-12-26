@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-25 23:01';
+const RELEASED = '2026-12-25 23:29';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -17,6 +17,7 @@ let conn = LS.get('conn', null);      // {url, key, tab}
 let grid = LS.get('grid', []);        // the training tab as shown in the sheet
 let tabs = LS.get('tabs', []);        // every training tab in the sheet: [{ name, days }]
 let cardio = LS.get('cardio', []);
+let garmin = LS.get('garmin', null);  // null: not set up. Otherwise { on: true, at, message } from the last time it was asked
 let log = LS.get('log', []);          // every logged lift with its date: [id, time, week, day, name, weight, 'reps, reps'], id is 'tab week-row'
 log = named(log);
 let queue = LS.get('queue', []);      // entries not yet confirmed by the sheet
@@ -255,6 +256,7 @@ async function sync() {
     if (mine !== conn.tab) { conn = { ...conn, tab: mine }; LS.set('conn', conn); if (mine) S = S && S.tab !== mine ? null : S; }
     // An older script does not send the log, so this phone keeps its own.
     grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
+    garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
     problem = '';
     syncing = false;
     if (queue.some(o => !sent.includes(o))) return sync(); // saved while this was on its way
@@ -267,7 +269,22 @@ async function sync() {
   }
   syncing = false;
   loadMoves(); repaint();
+  if (!problem) askGarmin();
 }
+/** Has the sheet collect new cardio from Garmin. It has a request of its own, so lifts never wait for it. */
+let asking = 0;
+async function askGarmin() {
+  if (!garmin || Date.now() - asking < 18e4) return;
+  asking = Date.now(); const asked = conn;
+  try {
+    const j = JSON.parse(await (await fetch(conn.url, { method: 'POST', body: JSON.stringify({ key: conn.key, garmin: true }) })).text());
+    if (!j.ok || !j.garmin || conn !== asked && conn?.url !== asked.url) return;
+    garmin = j.garmin.error === 'off' ? null : { on: true, at: Date.now(), message: j.garmin.message || '' }; LS.set('garmin', garmin);
+    cardio = j.cardio; LS.set('cardio', cardio);
+    if (view === 'home' || view === 'progress' || view === 'settings' && !document.activeElement?.matches('input')) draw();
+  } catch { asking = Date.now() - 12e4; /* no signal: ask again in a minute */ }
+}
+const garminText = () => !garmin ? '' : garmin.message || 'Cardio from your Garmin is added when you open the app.';
 const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress') draw(); else paintSync(); };
 /** Sample plan and five and a half weeks of made-up training, for people who have not connected a spreadsheet. Nothing leaves the phone. */
 function demoStart() {
@@ -790,8 +807,8 @@ function cardioView() {
   const seg = (k, opts) => { const b = opts.map(o => h('button', { 'aria-pressed': String(form[k] === o), tap: () => { form[k] = o; saveForm(); b.forEach(x => x.setAttribute('aria-pressed', String(x.textContent === o))); } }, o)); return h('div', { class: 'seg' }, b); };
   const f = (k, label, mode) => { const i = h('input', { id: 'c' + k, inputMode: mode || 'text', value: form[k] ?? '', autocomplete: 'off' }); i.addEventListener('input', () => { form[k] = i.value; saveForm(); }); return h('div', {}, h('label', { for: 'c' + k }, label), i); };
   const err = h('p', { class: 'err', role: 'alert' });
-  const recent = [...cardio.map(r => [r[0], r[1], r[2]]), ...queue.filter(o => o.type === 'cardio').map(o => [o.date, o.kind, o.minutes])].slice(-12).reverse();
-  return h('div', { class: 'scr' + (recent.length ? ' split' : '') }, h('div', { class: 'fill scroll' + (recent.length ? ' both' : ''), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { style: 'font-size:48px;margin:10px 0 18px' }, 'Cardio'), seg('kind', ['Run', 'Bike']), h('div', { class: 'g2' }, f('minutes', 'Minutes', 'decimal'), f('miles', 'Miles', 'decimal')), h('label', {}, 'Effort'), seg('effort', ['Easy', 'Steady', 'Hard']), h('div', { class: 'g2' }, f('hr', 'Avg heart rate', 'numeric'), f('note', 'Note'))),
+  const recent = [...cardio.map(r => [r[0], r[1], r[2]]), ...queue.filter(o => o.type === 'cardio').map(o => [o.date, o.kind, o.minutes])].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0).slice(-12).reverse();
+  return h('div', { class: 'scr' + (recent.length ? ' split' : '') }, h('div', { class: 'fill scroll' + (recent.length ? ' both' : ''), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { style: `font-size:48px;margin:10px 0 ${garmin ? 6 : 18}px` }, 'Cardio'), garmin && h('p', { class: 'mute by', style: 'margin-top:0' }, garminText()), seg('kind', ['Run', 'Bike']), h('div', { class: 'g2' }, f('minutes', 'Minutes', 'decimal'), f('miles', 'Miles', 'decimal')), h('label', {}, 'Effort'), seg('effort', ['Easy', 'Steady', 'Hard']), h('div', { class: 'g2' }, f('hr', 'Avg heart rate', 'numeric'), f('note', 'Note'))),
     h('ul', { class: 'lifts aside few' }, recent.map(r => h('li', {}, h('span', {}, `${r[1]}, ${r[2]} min`), h('span', {}, r[0]))))), err,
     h('button', { class: 'big', tap: () => {
       const m = num(form.minutes), mi = num(form.miles), hr = num(form.hr);
@@ -990,7 +1007,7 @@ function connect() {
   return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : version(), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, using, h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
     h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }
@@ -998,7 +1015,7 @@ function connect() {
       const other = !!conn && (demo || url !== conn.url), next = other || !conn?.tab ? { url, key } : { url, key, tab: conn.tab };
       if (other && !demo && queue.length && !sure) { sure = true; err.textContent = `${some(queue.length, 'entry', 'entries')} did not reach your current spreadsheet yet. Tap Save again to switch and lose ${queue.length === 1 ? 'it' : 'them'}.`; return; }
       if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
-      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin'].forEach(k => localStorage.removeItem('lift.' + k)); }
       conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }

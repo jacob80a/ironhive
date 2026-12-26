@@ -32,6 +32,25 @@ To start another program, do the same steps in the new spreadsheet, then change 
 
 Open **Settings**. The date and time under the title say when the version on your phone was finished. After an update, open the app twice: the first time downloads it, the second time shows it.
 
+## Cardio from a Garmin watch
+
+Optional. Your sheet can collect cardio from Garmin Connect each time you open the app, so you do not type it in.
+
+1. Sign in at https://connect.garmin.com/app/settings/personalApiToken, select **Create Key** and pick one year. Copy the key; Garmin shows it only once. Treat it like a password.
+2. In your spreadsheet open **Extensions > Apps Script**. If your script is older than this feature, replace it with the current `script.txt` and save.
+3. Open **Project Settings** (the gear), scroll to **Script Properties**, select **Add script property**, enter `GARMIN_KEY` as the property and your key as the value, and save. Never put the key in the code, in this repository or in the app.
+4. Back in the editor, run `setup`. Google asks for one more permission, to connect to an external service. The log should say "Garmin: connected".
+5. If you replaced the script: **Deploy > Manage deployments > pencil > New version > Deploy**. The address and the app's key stay the same.
+
+What to expect:
+
+- Runs, rides, walks, hikes, swims, rowing, elliptical, stairs, cross-country skiing and cardio sessions come in, with minutes, miles and average heart rate. Strength training and anything under five minutes is left out.
+- Effort comes from where your heart rate spent the most time: zones 1 and 2 are Easy, 3 is Steady, 4 and 5 are Hard. You can change it in the sheet.
+- The first time it adds the past week. After that it catches up on what is new, up to 90 days back.
+- If you also type a workout in, it is kept once: same day, same type and about the same length count as one.
+- A row you delete from the Cardio tab does not come back.
+- The key lasts a year at most. Garmin emails you a week before. Make a new one and repeat steps 3 and 4.
+
 ## Exercise pictures
 
 Tap a lift's name, or **How to** during a set, to see it move. A lift whose name the app does not recognize has no picture. The pictures for your plan are kept on the phone.
@@ -61,7 +80,7 @@ Tap **Progress** on the home screen for a training calendar, strength charts by 
 
 ## Updating the script
 
-When `script.txt` changes, replace the code in Extensions > Apps Script and save. Then open Deploy > Manage deployments, edit the deployment, choose New version and click Deploy. The URL and key stay the same.
+When `script.txt` changes, replace the code in Extensions > Apps Script and save. Run `setup` once, in case Google has to ask for a new permission. Then open Deploy > Manage deployments, edit the deployment, choose New version and click Deploy. The URL and key stay the same.
 
 Never share your key. To replace it, run `resetKey`, then `setup`.
 

@@ -3,6 +3,7 @@
  * Works with any Stronger By Science template as it comes, and changes nothing until you log a lift.
  * 1. Run setup() once. The key appears in the Execution log.
  * 2. Deploy > New deployment > Web app. Execute as: Me. Access: Anyone.
+ * Optional, for a Garmin watch: add your Garmin key as GARMIN_KEY in Project Settings > Script Properties. Never paste it in this code.
  */
 const CARDIO = 'Cardio', SETS = 'Sets';
 /** What each column holds, by its heading. The app has the same list. */
@@ -26,6 +27,8 @@ function setup() {
   setsTab(ss);
   console.log('Training tabs found: ' + tabs.map(t => t.name).join(', '));
   console.log('Your key (keep it private): ' + key);
+  const g = props.getProperty('GARMIN_KEY') ? garminImport(ss, props, garminList(props, true)) : null;
+  console.log(!g ? 'Garmin: not set up. That is fine if you do not use it.' : g.error ? 'Garmin: ' + g.message : 'Garmin: connected. New cardio added: ' + g.added);
 }
 
 /** The tabs you can train from: Week 1 on the top row and Day 1 in the first column. Hidden tabs count only when no other is there. */
@@ -112,7 +115,16 @@ function doPost(e) {
     const props = PropertiesService.getScriptProperties(), key = props.getProperty('KEY');
     const req = JSON.parse(e.postData.contents);
     if (!key || req.key !== key) out = { ok: false, code: 'key' };
-    else {
+    else if (req.garmin) {
+      // Garmin gets a request of its own, and is asked before the lock, so a slow answer never holds up a lift.
+      const got = garminList(props), lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try {
+        const ss = SpreadsheetApp.openById(props.getProperty('SHEET')), garmin = garminImport(ss, props, got);
+        SpreadsheetApp.flush();
+        out = { ok: true, garmin: garmin, cardio: readCardio(ss) };
+      } finally { lock.releaseLock(); }
+    } else {
       const lock = LockService.getScriptLock();
       lock.waitLock(20000);
       try {
@@ -125,7 +137,7 @@ function doPost(e) {
         });
         SpreadsheetApp.flush();
         const tabs = planTabs(ss), pick = n => tabs.find(t => t.name === n), tab = (pick(req.tab) || pick('4x') || tabs[0]).name;
-        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss) };
+        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY') };
       } finally { lock.releaseLock(); }
     }
   } catch (err) {
@@ -217,8 +229,85 @@ function saveCardio(ss, op) {
   if (!id) throw new Error('Bad id');
   if (!/^\d{4}-\d\d-\d\d$/.test(op.date)) throw new Error('Bad date');
   const opt = (v, max, what) => v === '' || v == null ? '' : num(v, 0, max, what);
-  const line = [op.date, text(op.kind), num(op.minutes, 1, 1000, 'minutes'), opt(op.miles, 500, 'miles'), opt(op.hr, 250, 'heart rate'), text(op.effort), text(op.note), id];
-  sh.getRange(find(sh, 8, id) || sh.getLastRow() + 1, 1, 1, 8).setValues([line]);
+  const line = [op.date, text(op.kind), num(op.minutes, 1, 1000, 'minutes'), opt(op.miles, 500, 'miles'), opt(op.hr, 250, 'heart rate'), text(op.effort), text(op.note), id], at = find(sh, 8, id);
+  // You typed in what your watch already sent: keep one row, with your effort and note.
+  const same = at ? null : cardioRows(ss).find(r => /^garmin-/.test(r.id) && twin(r, { date: op.date, kind: line[1], minutes: line[2] }));
+  if (same) { sh.getRange(same.row, 6).setValue(line[5]); if (line[6]) sh.getRange(same.row, 7).setValue(line[6]); return; }
+  sh.getRange(at || sh.getLastRow() + 1, 1, 1, 8).setValues([line]);
+}
+/** The latest cardio rows, to recognise a workout that is already there. */
+function cardioRows(ss) {
+  const list = readCardio(ss), first = cardioTab(ss).getLastRow() - list.length + 1;
+  return list.map((r, i) => ({ row: first + i, date: r[0], kind: r[1], minutes: Number(r[2]), miles: r[3], hr: r[4], id: r[7] }));
+}
+/** The same workout, once typed in and once from the watch: same day and type, and about as long. */
+function twin(a, b) { return a.date === b.date && a.kind === b.kind && Math.abs(a.minutes - b.minutes) <= Math.max(5, b.minutes * .2); }
+
+/* ---------- Garmin ---------- */
+const GARMIN = 'https://personal.connectapi.garmin.com';
+/** What counts as cardio, by Garmin's name for it. Anything else, such as strength training or motorcycling, is left out. */
+const SPORTS = [['Run', /run/], ['Bike', /^(?!motor).*(cycling|biking|bike|_ride|bmx|cyclocross)/], ['Hike', /hiking|rucking|mountaineering/], ['Walk', /walking/], ['Swim', /swimming/], ['Row', /rowing/], ['Elliptical', /elliptical/], ['Stairs', /stair|floor_climbing/], ['Ski', /cross_country|skate_skiing|backcountry/], ['Cardio', /cardio|hiit|jump_rope|multi_?sport|triathlon/]];
+
+/** Asks Garmin for recent activities: { list } or { error, message }. Asks at most every three minutes. */
+function garminList(props, now) {
+  const key = props.getProperty('GARMIN_KEY'), cache = CacheService.getScriptCache();
+  if (!key) return { error: 'off', message: 'No Garmin key yet.' };
+  if (now) cache.remove('GARMIN_TOKEN'); // setup() really tries the key you saved
+  else if (cache.get('GARMIN_ASKED')) return { early: true };
+  cache.put('GARMIN_ASKED', '1', 180);
+  try {
+    const ask = (path, how, auth) => UrlFetchApp.fetch(GARMIN + path, { method: how, headers: { Accept: how === 'post' ? '*/*' : 'application/json', Authorization: auth }, muteHttpExceptions: true });
+    // The last check, less a week for a watch that was late to sync. The first time: the past week.
+    const day = 864e5, today = Date.now(), last = Number(props.getProperty('GARMIN_OK')) || today, from = Utilities.formatDate(new Date(Math.max(last - 7 * day, today - 90 * day)), 'UTC', 'yyyy-MM-dd');
+    let token = cache.get('GARMIN_TOKEN'), res = null;
+    for (let i = 0; i < 2; i++) {
+      if (!token) {
+        const t = ask('/personalapitoken-service/personal-api/personal-api-key/token', 'post', 'ApiKey ' + key.trim());
+        if (t.getResponseCode() !== 200) return garminError(t.getResponseCode() === 400 ? 401 : t.getResponseCode());
+        token = t.getContentText().trim(); cache.put('GARMIN_TOKEN', token, 21600);
+      }
+      res = ask('/activitylist-service/activities/search/activities?start=0&limit=99&startDate=' + from, 'get', 'Bearer ' + token);
+      if (res.getResponseCode() !== 401) break;
+      token = null; cache.remove('GARMIN_TOKEN'); // expired early: get a new one, once
+    }
+    if (res.getResponseCode() !== 200) return garminError(res.getResponseCode());
+    const list = JSON.parse(res.getContentText());
+    if (!Array.isArray(list)) return garminError(0);
+    return { list: list };
+  } catch (err) { console.log('Garmin: ' + (err && err.message || err)); return garminError(0); }
+}
+function garminError(code) {
+  return code === 401 || code === 403 ? { error: 'key', message: 'Your Garmin key has expired or is not right. Make a new one and save it as GARMIN_KEY.' } : { error: 'busy', message: 'Garmin did not answer' + (code ? ' (' + code + ')' : '') + '. It will be asked again later.' };
+}
+/** One activity as a Cardio row, or null when it is not cardio. */
+function garminRow(a) {
+  const type = String(a && a.activityType && a.activityType.typeKey || ''), sport = SPORTS.find(s => s[1].test(type)), date = String(a && a.startTimeLocal || '').slice(0, 10), minutes = Math.round(a && a.duration / 60);
+  if (!sport || !/^\d+$/.test(String(a.activityId)) || !/^\d{4}-\d\d-\d\d$/.test(date) || !(minutes >= 5 && minutes <= 1000)) return null; // under five minutes is a false start
+  const miles = Math.round(a.distance / 1609.344 * 100) / 100, hr = Math.round(a.averageHR), zone = n => Number(a['hrTimeInZone_' + n]) || 0;
+  // Effort is where your heart rate spent the most time: zones 1 and 2 easy, 3 steady, 4 and 5 hard.
+  const time = [['Easy', zone(1) + zone(2)], ['Steady', zone(3)], ['Hard', zone(4) + zone(5)]].sort((x, y) => y[1] - x[1])[0];
+  return { id: 'garmin-' + a.activityId, date: date, kind: sport[0], minutes: minutes, miles: miles > 0 && miles <= 500 ? miles : '', hr: hr > 0 && hr <= 250 ? hr : '', effort: time[1] > 0 ? time[0] : '' };
+}
+/** Adds the activities that are not in the sheet yet. One you delete from the sheet stays gone. */
+function garminImport(ss, props, got) {
+  if (got.error) return { error: got.error, message: got.message };
+  if (got.early) return { added: 0 };
+  const sh = cardioTab(ss), rows = cardioRows(ss);
+  let seen = [], added = 0;
+  try { seen = JSON.parse(props.getProperty('GARMIN_SEEN') || '[]'); } catch (err) { /* start again */ }
+  got.list.map(garminRow).filter(Boolean).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0).forEach(a => {
+    if (seen.includes(a.id) || rows.some(r => r.id === a.id)) return;
+    const mine = rows.find(r => !r.used && !/^garmin-/.test(r.id) && twin(r, a));
+    if (mine) { // typed in already: fill in only what is missing
+      mine.used = true;
+      if (!mine.miles && a.miles) sh.getRange(mine.row, 4).setValue(a.miles);
+      if (!mine.hr && a.hr) sh.getRange(mine.row, 5).setValue(a.hr);
+    } else { sh.getRange(sh.getLastRow() + 1, 1, 1, 8).setValues([[a.date, a.kind, a.minutes, a.miles, a.hr, a.effort, 'From Garmin', a.id]]); added++; }
+    seen.push(a.id);
+  });
+  props.setProperty('GARMIN_SEEN', JSON.stringify(seen.slice(-300)));
+  props.setProperty('GARMIN_OK', String(Date.now()));
+  return { added: added };
 }
 
 /** Row holding this ID, so sending the same entry twice never makes a duplicate. */
