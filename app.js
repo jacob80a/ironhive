@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-27 08:42';
+const RELEASED = '2026-12-27 11:24';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -747,7 +747,7 @@ const known = new Map(), moveOf = name => { if (!known.has(name)) known.set(name
 const figure = (name, where) => { const m = moveOf(name); return m && h('div', { class: 'move ' + where, role: 'img', 'aria-label': `${m.replace(/-/g, ' ')}, drawn in three poses`, style: `background-image:url(moves/${m}.webp)` }); };
 function showMove(name) {
   const m = moveOf(name); if (!m) return;
-  openSheet(name, figure(name, 'large'), h('p', { class: 'mute by' }, `Pictured: ${m.replace(/-/g, ' ')}. Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.`), h('button', { class: 'big', tap: shut }, 'Got it'));
+  openSheet(name, figure(name, 'large'), h('p', { class: 'mute by' }, `Pictured: ${m.replace(/-/g, ' ')}. Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.`), h('button', { class: 'big', tap: closeSheet }, 'Got it'));
 }
 /** Loads the pictures for every lift in your plan, so they are there without signal. */
 const loaded = new Set();
@@ -812,7 +812,7 @@ function choose(was, cb, back) {
   };
   const seg = ['All exercises', 'No machines'].map((t, i) => h('button', { 'aria-pressed': String(!!form.home === !!i), tap: () => { form.home = !!i; LS.set('form', form); seg.forEach((b, k) => b.setAttribute('aria-pressed', String(k === i))); paint(); } }, t));
   find.addEventListener('input', paint); find.addEventListener('keydown', e => { if (e.key === 'Enter') find.blur(); }); paint(); // the keyboard goes away and the list stays
-  openSheet(was ? `Instead of ${was}` : 'Add an exercise', find, mine, h('div', { class: 'seg', style: 'margin:10px 0 4px' }, seg), list, h('button', { class: 'link', tap: shut }, 'Cancel'));
+  openSheet(was ? `Instead of ${was}` : 'Add an exercise', find, mine, h('div', { class: 'seg', style: 'margin:10px 0 4px' }, seg), list, h('button', { class: 'link', tap: closeSheet }, 'Cancel'));
   sheetEl.firstChild.classList.add('tall');
 }
 /** Sets, reps and weight on one sheet. Filled in from the last time you did it. */
@@ -857,7 +857,7 @@ function liftSheet(x, w, d) {
     if (!P.off[x.key]) opt('Skip it this time', change(() => { delete P.own[x.key]; P.off[x.key] = was; }));
   }
   if (!opts.length) return showMove(x.name);
-  openSheet(x.name, figure(x.name, 'some'), ...opts, moveOf(x.name) ? h('p', { class: 'mute by' }, 'Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.') : null, h('button', { class: 'big', tap: shut }, 'Got it'));
+  openSheet(x.name, figure(x.name, 'some'), ...opts, moveOf(x.name) ? h('p', { class: 'mute by' }, 'Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.') : null, h('button', { class: 'big', tap: closeSheet }, 'Got it'));
 }
 function addTo(w, d) { another('', null, o => { const P = prepFor(w, d), key = newKey(w, d, P.own); P.own[key] = o; setPrep(P); flash = key; draw(); }); }
 /** The same choices during a workout. */
@@ -1108,14 +1108,58 @@ function done() {
 
 /* ---------- sheets that slide over a screen ---------- */
 function openSheet(title, ...kids) {
-  sheetEl.replaceChildren(h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h2', { class: title.length > 24 ? 'long' : null }, title), ...kids)); sheetEl.hidden = false;
-  sheetEl.onclick = e => { if (e.target === sheetEl) shut(); };
+  sheetEl.replaceChildren(h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('div', { class: 'grip' }, h('button', { 'aria-label': 'Close', tap: closeSheet })), h('h2', { class: title.length > 24 ? 'long' : null }, title), ...kids));
+  sheetEl.hidden = false; sheetEl.className = ''; sheetEl.style.cssText = '';
+  sheetEl.onclick = e => { if (e.target === sheetEl) closeSheet(); };
 }
 const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
+/** Closes a sheet by sliding it down. speed: how fast the finger left it, in pixels per millisecond. */
+function slideOff(speed = 0) {
+  const el = sheetEl.firstChild; if (!el || sheetEl.className === 'gone') return;
+  const left = el.offsetHeight - pulledBy(el), ms = calm.matches ? 0 : Math.round(Math.min(240, Math.max(110, left / Math.max(speed, 1.8))));
+  glide(el, el.offsetHeight, ms); sheetEl.className = 'gone';
+  setTimeout(() => { if (sheetEl.firstChild === el) shut(); }, ms); // another sheet may have taken its place
+}
+const closeSheet = () => slideOff();
+/** How far down a sheet is right now, also halfway through a movement. */
+const pulledBy = el => new DOMMatrix(getComputedStyle(el).transform).m42;
+/** Puts a sheet y pixels down, and lets the screen behind it brighten along. */
+function glide(el, y, ms = 0) {
+  if (ms) { glide(el, pulledBy(el)); el.offsetHeight; } // start from where it is
+  el.style.animation = 'none'; el.style.transition = ms ? `transform ${ms}ms cubic-bezier(.25,.6,.4,1)` : 'none'; el.style.transform = `translateY(${y}px)`;
+  sheetEl.style.transition = ms ? `background-color ${ms}ms` : 'none'; sheetEl.style.backgroundColor = `rgba(0,0,0,${(.72 * (1 - Math.min(1, y / el.offsetHeight))).toFixed(3)})`;
+}
+/* Swipe down to close, as in iPhone apps. A list that is scrolled down scrolls back up first; the bar at the top always pulls. */
+let drag = null;
+sheetEl.addEventListener('touchstart', e => {
+  const el = sheetEl.firstChild, t = e.touches[0]; if (drag?.on) return letGo(false); // a second finger
+  drag = null; if (!el || e.touches.length > 1 || !el.contains(e.target) || sheetEl.className === 'gone') return;
+  if (!e.target.closest('.grip')) for (let n = e.target; n !== sheetEl; n = n.parentElement) if (n.scrollTop > 0 || n === document.activeElement && n.matches('input')) return;
+  drag = { el, x: t.clientX, y: t.clientY, on: false, trail: [] };
+}, { passive: true });
+sheetEl.addEventListener('touchmove', e => {
+  if (!drag) return; const t = e.touches[0], down = t.clientY - drag.y, side = Math.abs(t.clientX - drag.x);
+  if (!drag.on) {
+    if (Math.max(Math.abs(down), side) < 5) return;
+    if (down <= side || !e.cancelable) { drag = null; return; } // scrolling up, or sideways
+    drag.on = true; drag.y = t.clientY - Math.max(0, pulledBy(drag.el)); sheetEl.className = 'held';
+  }
+  e.preventDefault(); const y = Math.max(0, t.clientY - drag.y);
+  glide(drag.el, y); drag.trail.push([e.timeStamp, y]); drag.trail = drag.trail.filter(p => e.timeStamp - p[0] < 90);
+}, { passive: false });
+/** The finger is off the sheet: it closes when it would have slid far enough, and otherwise goes back up. */
+function letGo(may, at = 0) {
+  const p = drag; drag = null; if (!p?.on || sheetEl.firstChild !== p.el) return;
+  const [a, b] = [p.trail[0], p.trail.at(-1)], speed = b && b[0] > a[0] && at - b[0] < 60 ? (b[1] - a[1]) / (b[0] - a[0]) : 0;
+  if (may && b && b[1] + speed * 400 > Math.min(p.el.offsetHeight * .4, 200)) return slideOff(speed);
+  sheetEl.className = ''; glide(p.el, 0, 220);
+}
+sheetEl.addEventListener('touchend', e => letGo(true, e.timeStamp));
+sheetEl.addEventListener('touchcancel', () => letGo(false));
 addEventListener('keydown', e => { if (e.key === 'Escape') shut(); });
 /** Asks first. Only for what Undo cannot bring back. The safe answer is at the bottom, where a hasty second tap lands. */
 function really(title, text, yes, act, no) {
-  openSheet(title, h('p', { style: 'font-size:18px;margin-bottom:18px' }, text), h('button', { class: 'big', tap: () => { shut(); act(); } }, yes), h('button', { class: 'big alt', style: 'margin-top:12px', tap: shut }, no));
+  openSheet(title, h('p', { style: 'font-size:18px;margin-bottom:18px' }, text), h('button', { class: 'big', tap: () => { shut(); act(); } }, yes), h('button', { class: 'big alt', style: 'margin-top:12px', tap: closeSheet }, no));
 }
 /** Leaving a workout early. */
 function leave() {
@@ -1259,7 +1303,7 @@ function dayDetail(d) {
   const none = did.length || todo.length ? null : [h('p', { style: 'font-size:18px' }, open ? `Day ${open.d} was planned. It is still to do.` : D.missed.has(k) ? 'A workout was planned, but none was logged.' : k < now ? cardio ? 'No lifting.' : 'Nothing logged.' : `No workout planned${k === now ? ' today' : ''}.`),
     x ? [h('p', { class: 'mute', style: 'margin-top:16px;font-weight:600' }, open ? 'Planned again' : 'Next workout'), h('button', { class: 'opt', tap: () => dayDetail(day) }, h('span', {}, `Day ${x.d}: ${(mains(x.w, x.d)[0] || dayLifts(x.d)[0]).name}`, h('small', {}, after === now ? 'Today' : longDate(day))), h('span', { style: 'flex:none' }, 'Week ' + x.w))] : null];
   const go = k === now && todo.length; // the home screen has the same workout, ready to start
-  openSheet(longDate(d), ...[did, cardio, todo, none].flat(2).filter(Boolean), h('button', { class: 'big' + (go ? '' : ' alt'), style: 'margin-top:18px', tap: () => { shut(); if (go) { want = { d: plans[0].d, on: now }; view = 'home'; dir = 'bak'; draw(); } } }, go ? 'Go to workout' : 'Close'));
+  openSheet(longDate(d), ...[did, cardio, todo, none].flat(2).filter(Boolean), h('button', { class: 'big' + (go ? '' : ' alt'), style: 'margin-top:18px', tap: () => { if (!go) return closeSheet(); shut(); want = { d: plans[0].d, on: now }; view = 'home'; dir = 'bak'; draw(); } }, go ? 'Go to workout' : 'Close'));
 }
 
 /* ---------- progress: are you on track? ---------- */
@@ -1300,7 +1344,7 @@ function onTrack(D, all) {
     h('button', { class: 'link more', tap: () => openSheet('How this is worked out',
       h('p', {}, 'Workouts: what you have done against the days your plan had, counted from your first workout. Two or more missed in the last four weeks counts as behind.'),
       h('p', {}, 'Lifts: the last three hard weeks against their targets. Beating them by one or more on average is ahead. Missing two of the three, or falling two or more short in total, is behind. Easy weeks do not count.'),
-      h('p', {}, 'A lift you skipped or swapped the last two times is on hold.'), h('button', { class: 'big', tap: shut }, 'Got it')) }, 'How this is worked out'));
+      h('p', {}, 'A lift you skipped or swapped the last two times is on hold.'), h('button', { class: 'big', tap: closeSheet }, 'Got it')) }, 'How this is worked out'));
 }
 /** A small line without a scale, to compare shapes at a glance. */
 function spark(pts) {
