@@ -73,7 +73,7 @@ An iPhone does not show pictures in the notifications of a web app. Tap one to o
 
 A sign at the top shows that a set is running, and for how long. On a set to failure the screen gets a pulse that speeds up while you hold on. The last three seconds of a rest tick softly before the chime. An iPhone on silent plays neither.
 
-Each working set is saved to your sheet as soon as you tap **Done**, and two quick notes confirm it. Warm-ups are not saved. A lift you have not finished stands in the Sets tab with **In progress** next to it. Your program tab gets the result after the last set, because the template only has room for that one.
+Each working set is saved to your sheet as soon as you tap **Done**, and two quick notes confirm it. Warm-ups are not saved. They come from the app, not from your sheet or the SBS program: before squat, bench, deadlift and overhead press it suggests the empty bar for 10, then about 50% of the day's weight for 5, 70% for 3 and 85% for 1. **Skip warm-up** goes straight to your first set. A lift you have not finished stands in the Sets tab with **In progress** next to it. Your program tab gets the result after the last set, because the template only has room for that one.
 
 Close the app, refresh it or lose your connection, and you come back to the same set, with the same rest time left. That place is kept on the phone, in the app you started in. Safari, a private tab and the app on your Home Screen do not share it, so always open Ironhive from the Home Screen.
 
@@ -81,9 +81,11 @@ The app asks before it does something you cannot undo, such as canceling or endi
 
 The line under the main button says when the app last heard from your sheet. While the app is open it looks once a minute, and it sends waiting entries by itself as soon as there is a signal. Tap the line to check right away.
 
+If you edit the spreadsheet yourself, tap that line or **Settings > Sync spreadsheet** to see your edits at once. In a workout you already started, new weights and reps reach the lifts you have not begun, unless you changed those in the app. An exercise you took out of the sheet leaves the workout too.
+
 ## Which version you have
 
-Open **Settings**. The date and time under the title say when the version on your phone was finished. After an update, open the app twice: the first time downloads it, the second time shows it.
+Open **Settings**. The date and time under **Check for updates** say when the version on your phone was finished. Tap that button to get the newest version. The app downloads it, starts again and tells you when it is done. A workout in progress is kept. The app also looks for updates by itself: opening it twice does the same, because the first time downloads the new version and the second time shows it. If the script changed too, see [Updating the script](#updating-the-script).
 
 ## Cardio from a Garmin watch
 
@@ -131,7 +133,7 @@ Tap **Progress** on the home screen. The card at the top says whether you are on
 - **Workouts** compares what you have done with the days your plan had since your first workout. Being behind on two or more from the last four weeks counts as behind. The bar shows all workouts in the program, with a mark for where the plan would be today, and the date you finish.
 - **Lifts** compares the last three hard weeks with their targets. Beating them by one or more on average is ahead. Missing two of the three, or falling two or more short in total, is behind. Easy weeks do not count. A lift you skipped or swapped the last two times is on hold.
 
-Below it are the training calendar, every main lift with its trend, strength by week, last sets against their targets, weekly volume, cardio and best sets. Tap a lift to see its chart, and slide a finger over a chart to read a week. The dates come from the Sets and Cardio tabs in your sheet.
+Below it are the training calendar, every main lift with its trend, strength by week, last sets against their targets, weekly volume, cardio and best sets. Tap any day on the calendar to see what you did or what is planned: each exercise with its weight, sets and reps. The arrows go up to the program's last month, and later weights can still change with your workouts. Hexagons are workouts; today just says Today. Tap a lift to see its chart, and slide a finger over a chart to read a week. The dates come from the Sets and Cardio tabs in your sheet.
 
 - Planned days follow the number of training days in your plan. For four days they are Monday, Tuesday, Thursday and Friday. Training on another day in the same week, or up to two days before, makes up for one, so it does not count as missed. On a day off, a workout you still have to do from this week shows as planned for today.
 - Estimated 1-rep max uses the Epley formula: weight x (1 + reps / 30). Single weeks jump around, so the line is the average of three.

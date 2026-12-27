@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-26 09:20';
+const RELEASED = '2026-12-27 08:42';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -57,6 +57,15 @@ function h(tag, props, ...kids) {
   return e;
 }
 const s$ = (tag, a) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in a) e.setAttribute(k, a[k]); return e; };
+/** Line drawings for buttons, made for this app. */
+const ICONS = {
+  sync: 'M20 10.500A8.200 8.200 0 0 0 5.300 7L3.500 9M3.500 4v5h5M4 13.500A8.200 8.200 0 0 0 18.700 17l1.800-2M20.500 20v-5h-5', get: 'M12 3.500v11.500M6.500 10l5.500 5.500 5.500-5.500M4.500 20.500h15', ok: 'M4 12.500l5.500 5.500L20 6.500',
+  chart: 'M3.500 20.500h17M7 16v-4M12 16V4.500M17 16V8.500', heart: 'M12 20.500C5.800 16 3 12.800 3 9.200A4.700 4.700 0 0 1 12 7a4.700 4.700 0 0 1 9 2.200c0 3.600-2.800 6.800-9 11.300z', cal: 'M4 6h16v14.500H4zM4 11h16M8.500 3.500V8M15.500 3.500V8', dials: 'M3.500 7.500h8M16.500 7.500h4M3.500 16.500h4M12.500 16.500h8M11.500 7.500a2.500 2.500 0 1 0 5 0 2.500 2.500 0 1 0-5 0M7.500 16.500a2.500 2.500 0 1 0 5 0 2.500 2.500 0 1 0-5 0'
+};
+const icon = k => { const v = s$('svg', { viewBox: '0 0 24 24', class: 'ico i-' + k, 'aria-hidden': 'true' }); v.append(s$('path', { d: ICONS[k] })); return v; };
+/** A button that says how far it is, with a mark that turns while it works and a tick when it is done. */
+const act = (id, mark, [state, words], tap) => h('button', { class: 'act', id, 'data-state': state, tap }, icon(mark), icon('ok'), h('span', {}, words));
+function paintAct(id, [state, words]) { const e = document.getElementById(id); if (!e) return; if (e.dataset.state !== state) e.dataset.state = state; if (e.lastChild.textContent !== words) e.lastChild.textContent = words; }
 const num = s => { const n = parseFloat(String(s ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
 const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 const pad = n => String(n).padStart(2, '0');
@@ -207,9 +216,24 @@ function due(on = new Date()) {
   const rank = x => ['begun', 'today', 'missed', 'next', 'extra'].indexOf(x.why);
   return turns(on).sort((x, y) => rank(x) - rank(y) || (x.why === 'missed' ? y.date - x.date : x.why === 'next' ? x.date - y.date : x.w - y.w || x.d - y.d))[0] || null;
 }
+/**
+ * Every workout still to come on the date it is planned for, up to the program's last week: Map of date to [{ w, d, near }].
+ * A late workout, or one in progress, belongs to today, and the rest follow as if you finish it. near: the very next one of its training day.
+ */
+function coming() {
+  const now = today(), mon = monday(new Date()), T = train(), done = trained(), up = due(), out = new Map(), add = (k, x) => out.set(k, [...(out.get(k) || []), x]);
+  const here = S && S.phase !== 'end' ? { w: S.week, d: S.day } : up && (up.why === 'begun' || up.why === 'missed') ? up : null;
+  if (here) add(now, { w: here.w, d: here.d, near: true });
+  turns().forEach(({ w, d }) => {
+    const mine = here?.d === d, times = [...(done.get(d) || []), ...(mine ? [Date.now()] : [])]; let n = mine ? Math.max(w, here.w + 1) : w;
+    for (let day = addDays(mon, T[d - 1]); n <= plan().weeks; day = addDays(day, 7)) if (iso(day) >= now && !served(times, day)) { add(iso(day), { w: n, d, near: n === w }); n++; }
+  });
+  return out;
+}
 const nextUp = () => { const x = due(); return x && [x.w, x.d]; };
 const dayName = d => WEEKDAY[(d.getDay() + 6) % 7];
-const whenText = x => x.why === 'begun' ? 'Started today' : x.why === 'today' ? "Today's workout" : x.why === 'missed' ? `Still to do from ${dayName(x.date)}` : x.why === 'next' ? `Planned for ${dayName(x.date)}, ${x.date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : 'Ahead of schedule';
+const longDate = d => `${dayName(d)}, ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
+const whenText = x => x.why === 'begun' ? 'Started today' : x.why === 'today' ? "Today's workout" : x.why === 'missed' ? `Still to do from ${dayName(x.date)}` : x.why === 'next' ? `Planned for ${longDate(x.date)}` : 'Ahead of schedule';
 let want = null;                      // another day picked on the home screen: { d, on }, for that date only
 const upNow = () => (want?.on === today() && turns().find(x => x.d === want.d)) || due();
 /** What to say about a logged lift. The sheet does the math; this only says which way it will go. */
@@ -296,7 +320,8 @@ async function sync(how) {
       const newest = conn.tab ? '' : (j.log || []).reduce((a, r) => !a || r[1] > a[1] ? r : a, null)?.[0].replace(/ \S+$/, ''), mine = tabs.length === 1 ? tabs[0].name : [conn.tab, newest].find(n => tabs.some(t => t.name === n));
       if (mine !== conn.tab) { conn = { ...conn, tab: mine }; LS.set('conn', conn); if (mine) S = S && S.tab !== mine ? null : S; }
       // An older script does not send the log, so this phone keeps its own.
-      grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
+      const was = ahead();
+      grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); if (!j.tab || j.tab === S?.tab) follow(was); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
       garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
       script = j.can || 1; LS.set('script', script); pushKey = j.push || ''; LS.set('pushkey', pushKey);
       // The sheet keeps your rest and reminder times. The first time, it gets the ones from this phone.
@@ -318,11 +343,36 @@ async function sync(how) {
       : 'offline';
   }
   syncing = false;
+  if (wanted && !problem) { pulled = Date.now(); setTimeout(paintSync, 3100); }
+  wanted = false;
   if (same || problem && problem === before) paintSync(); else { loadMoves(); repaint(); }
   if (!problem) { askGarmin(how === true ? 9e5 : 18e4); keepAlerts(); badge(); }
 }
+/** The lifts of this workout you have not begun, with what the plan asks for. */
+const ahead = () => !S || S.phase === 'end' ? [] : S.order.filter((k, i) => !S.own[k] && plan().byRow.has(k) && (i > S.at || i === S.at && !S.step && !S.reps[k].length && (S.phase === 'set' || S.phase === 'rest'))).map(k => [k, lift(k, S.week)]);
+/** A weight or rep count changed in the sheet also reaches the workout you are in, unless you changed it here yourself. */
+function follow(was) {
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b); let moved = false;
+  for (const [k, old] of was) {
+    if (!plan().byRow.has(k)) continue;
+    const L = lift(k, S.week);
+    if (!eq(L.weight, old.weight) && eq(S.wt[k], old.weight)) { S.wt[k] = L.weight; moved = true; }
+    if (!eq(L.norm, old.norm) && eq(S.norm[k], old.norm)) { S.norm[k] = L.norm; moved = true; }
+  }
+  // An exercise you took out of the sheet also leaves the workout, with the steps you could undo. An empty answer never clears a workout.
+  const gone = S && S.phase !== 'end' && dayLifts(S.day).length ? S.order.slice(S.at).filter(k => !S.own[k] && !plan().byRow.has(k)) : [];
+  if (gone.length) {
+    if (gone.includes(S.order[S.at])) { S.step = 0; if (S.phase !== 'rest') S.phase = 'set'; }
+    S.order = S.order.filter((k, i) => i < S.at || !gone.includes(k)); S.all -= gone.length; past = []; moved = true;
+    if (S.at >= S.order.length) return S.results.length ? finish() : closeSession();
+  }
+  if (moved) { keep(); if (view === 'session') draw(); }
+}
 /** Drops a request that hangs, usually because the phone was locked while it was on its way, and asks again. */
 function fresh() { turn++; syncing = false; line?.abort(); sync(); }
+/** The sync buttons. A check that has been running for a while may have read the sheet before your last edit, so it starts over. */
+let wanted = false, pulled = 0;
+function pull() { misses = 0; wanted = true; if (syncing && Date.now() - tried > 3000) fresh(); else sync(); }
 /**
  * The heartbeat, every five seconds while the app is on screen. It keeps the line under the button true: it sends what is waiting, tries again
  * after a failure (sooner at first, then every two minutes), and looks once a minute whether the sheet changed. A workout is left alone.
@@ -378,7 +428,9 @@ async function askGarmin(gap = 18e4) {
 }
 const restsOp = () => ({ type: 'rests', name: 'Rest times', rests: { ...rests } }), remindOp = () => ({ type: 'remind', name: 'Reminder times', remind: { ...remindAt } });
 const garminText = () => !garmin ? '' : garmin.message || 'Cardio from your Garmin is added when you open the app.';
-const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress' || view === 'today') draw(); else paintSync(); };
+/** Settings can be drawn again without losing something you are typing or picking. */
+const untouched = () => sheetEl.hidden && !document.activeElement?.matches('input') && ['url', 'key'].every(k => (document.getElementById(k[0])?.value ?? '') === (conn?.[k] || ''));
+const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress' || view === 'today' || view === 'settings' && untouched()) draw(); else paintSync(); };
 /** Sample plan and six weeks of made-up training up to yesterday, for people who have not connected a spreadsheet. Nothing leaves the phone. */
 function demoStart() {
   const G = Array.from({ length: 49 }, () => Array(148).fill('')), over = [1, 2, 0, 3, -1, 2], WEEKS = 21, TRAIN = [0, 1, 3, 4];
@@ -446,8 +498,10 @@ function syncState() {
   if (problem) return ['off', 'Tap to try again'];
   return checked ? ['ok', `Up to date with your sheet, ${ago(checked)}`] : ['wait', 'Not checked yet'];
 }
-function syncLine() { const [state, words] = syncState(); return h('button', { class: 'sync', id: 'sync', 'data-state': state, tap: () => { misses = 0; sync(); } }, words); }
-function paintSync() { const e = document.getElementById('sync'); if (!e) return; const [state, words] = syncState(); if (e.dataset.state !== state) e.dataset.state = state; if (e.textContent !== words) e.textContent = words; }
+function syncLine() { const [state, words] = syncState(); return h('button', { class: 'sync', id: 'sync', 'data-state': state, tap: pull }, words); }
+/** The sync button in Settings. */
+const pullState = () => syncing && !hushed ? ['busy', 'Syncing'] : Date.now() - pulled < 3000 ? ['ok', 'Synced'] : ['idle', 'Sync spreadsheet'];
+function paintSync() { paintAct('pull', pullState()); const e = document.getElementById('sync'); if (!e) return; const [state, words] = syncState(); if (e.dataset.state !== state) e.dataset.state = state; if (e.textContent !== words) e.textContent = words; }
 
 /* ---------- session engine ---------- */
 function start(week, day) {
@@ -849,22 +903,13 @@ function plateText(w) {
 /** Writes the weight on a plate. Light plates get dark figures. */
 function stamp(svg, p, x, y, size) { const t = s$('text', { x, y, 'font-size': size, 'text-anchor': 'middle', 'dominant-baseline': 'central', class: 'n', fill: p[0] === 10 || p[0] === 2.5 ? '#15110f' : '#fff' }); t.textContent = p[0]; svg.append(t); }
 const drawing = (svg, x, y, width, height, fill, rx = 2) => svg.append(s$('rect', { x, y, width, height, rx, fill }));
-function barbell(name, w) {
+/** The bar to load: one end of it, heaviest plate first, with the weight on every plate. Large on the set screen, smaller on the rest screen. */
+function loadBar(name, w, where = 'load') {
   if (!BARBELL.test(name) || w == null || w < 45) return null;
-  const ps = platesFor(w), width = ps.reduce((a, p) => a + p[3] + 2, 0), v = s$('svg', { viewBox: '0 0 300 110', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
-  const x0 = Math.round(120 - width / 2);
-  R(0, 51, x0, 8, '#8f8883'); R(x0 - 10, 43, 10, 24, '#b7b0ab'); R(x0, 47, 300 - x0 - 20, 16, '#cfc9c4', 3);
-  let x = x0 + 2;
-  for (const p of ps) { R(x, 55 - p[2] / 2, p[3], p[2], p[1], 3); R(x + 2, 55 - p[2] / 2 + 5, 2, p[2] - 10, '#ffffff66', 1); x += p[3] + 2; }
-  return h('div', { class: 'bar' }, v, h('p', {}, plateText(w)));
-}
-/** The next bar to load, small enough for the rest screen: one end of it, heaviest plate first, with the weight on every plate. */
-function loadBar(name, w) {
-  if (!BARBELL.test(name) || w == null || w < 45) return null;
-  const ps = platesFor(w), tall = { 45: 60, 25: 52, 10: 44, 5: 38, 2.5: 32 }, W = Math.max(250, 28 + ps.length * 29 + 34), v = s$('svg', { viewBox: `0 0 ${W} 60`, preserveAspectRatio: 'xMinYMid meet', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
+  const ps = platesFor(w), tall = { 45: 60, 25: 52, 10: 44, 5: 38, 2.5: 32 }, W = Math.max(where === 'bar' ? 196 : 250, 28 + ps.length * 29 + 34), v = s$('svg', { viewBox: `0 0 ${W} 60`, preserveAspectRatio: 'xMinYMid meet', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
   R(-80, 26, 100, 8, '#8f8883'); R(16, 19, 8, 22, '#b7b0ab'); R(24, 23, W - 26, 14, '#cfc9c4', 3);
   ps.forEach((p, i) => { const x = 28 + i * 29, H = tall[p[0]]; R(x, 30 - H / 2, 27, H, p[1], 4); R(x + 2.5, 34 - H / 2, 1.5, H - 8, '#ffffff66', 1); stamp(v, p, x + 14.5, 30.5, p[0] === 2.5 ? 15 : 18); });
-  return h('div', { class: 'load', role: 'img', 'aria-label': `Load ${plateText(w)}` }, v, h('span', {}, ps.length ? 'each side' : 'just the bar'));
+  return h('div', { class: where, role: 'img', 'aria-label': `Load ${plateText(w)}` }, v, h('span', {}, ps.length ? 'each side' : 'just the\u00a0bar'));
 }
 /** When the set on screen began. Kept with the workout, so it goes on counting after the app was closed. */
 function begun() { const id = [S.order[S.at], S.step].join(); if (S.live?.id !== id) { S.live = { id, at: Date.now() }; keep(); } return S.live; }
@@ -901,6 +946,7 @@ function topBar() {
 function draw() {
   clearInterval(ticker);
   if (S && S.phase === 'rest' && Date.now() >= S.until) { S.phase = 'set'; keep(); }
+  if (view !== 'settings' && !renewing) { news = ''; stage = 'idle'; }
   const f = !conn ? connect : view === 'session' && S ? session : view === 'done' && S ? done : view === 'cardio' ? cardioView : view === 'progress' ? progress : view === 'today' ? briefing : view === 'settings' ? connect : home;
   const el = f(), p = f === session ? now() : null, out = p && S.phase === 'set' && allOut(p);
   // Animate only when this is a different screen, not when the same one refreshes.
@@ -957,7 +1003,8 @@ function home() {
   if (tabs.length > 1 && !conn.tab) return h('div', { class: 'scr split' }, h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { style: 'font-size:56px;margin:18px 0 10px' }, 'Which plan?'), h('p', { class: 'mute', style: 'margin-bottom:16px' }, 'Your spreadsheet has more than one. Pick the one you train from. You can change it in Settings.')), h('div', { class: 'aside' }, tabList())), h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings')));
   if (!days().length) return h('div', { class: 'scr' }, h('div', { class: 'fill set' }, h('h1', {}, problem ? 'Could not load your plan' : syncing || !grid.length ? 'Getting your plan' : 'No plan in this tab'), h('p', { class: 'mute', style: 'margin:14px 0' }, problem === 'offline' ? 'No connection. Try again when you have signal.' : problem), problem && !/^The key/.test(problem) ? h('p', { class: 'mute' }, 'Your web app URL and key are saved. You do not need to enter them again.') : null), problem && h('button', { class: 'big', tap: sync }, 'Try again'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
   const W = plan().weeks, live = S && S.phase !== 'end', up = live ? null : upNow(), n = live ? [S.week, S.day] : up && [up.w, up.d];
-  const foot = h('div', { class: 'foot nav' }, h('button', { class: 'link', tap: () => { month = 0; view = 'progress'; draw(); } }, 'Progress'), h('button', { class: 'link', tap: () => { view = 'cardio'; draw(); } }, 'Cardio'), h('button', { class: 'link', tap: pick }, 'All days'), h('button', { class: 'link', tap: () => { view = 'settings'; draw(); } }, 'Settings'));
+  const nav = (mark, words, tap) => h('button', { class: 'link', tap }, icon(mark), words), show = v => () => { month = 0; view = v; draw(); };
+  const foot = h('div', { class: 'foot nav' }, nav('chart', 'Progress', show('progress')), nav('heart', 'Cardio', show('cardio')), nav('cal', 'All days', pick), nav('dials', 'Settings', show('settings')));
   const warn = warning();
   if (!n) return h('div', { class: 'scr split home' }, h('div', { class: 'fill lead' }, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, `All ${W} weeks are logged. For another round, make a fresh copy of the spreadsheet and connect it in Settings.`)), warn, foot);
   const [w, d] = n, L = agenda(w, d, live ? S : prepFor(w, d)), open = key => S.order.slice(S.at).find(k => k == key);
@@ -1002,7 +1049,7 @@ function setView() {
   const stop = p.kind === 'open' ? (L.aim ? `Stop with ${L.aim} or fewer reps left` : 'Stop with no reps left') : p.kind === 'fail' ? 'As many as you can' : p.last && L.kind === 'rir' && L.aim != null ? `Aim to have ${some(L.aim, 'rep')} left` : null;
   return h('div', { class: 'scr split sess' + (hard ? ' out tip' : stop ? ' tip' : '') }, topBar(),
     h('div', { class: 'fill set lead' }, liveSign(p), h('h1', { class: 'wear' + (L.name.length > 16 ? ' long' : '') + (L.name.length > 30 ? ' longer' : '') }, L.name), h('p', { class: 'which' }, out ? 'Last set' : setName(p)),
-      h('div', { class: 'pair' }, hard && heartLine(), wBox, repBox), (typeof p.weight === 'number' ? barbell(L.name, p.weight) : null) || figure(L.name, 'mid'), dots,
+      h('div', { class: 'pair' }, hard && heartLine(), wBox, repBox), (typeof p.weight === 'number' ? loadBar(L.name, p.weight, 'bar') : null) || figure(L.name, 'mid'), dots,
       stop && h('p', { class: 'which stop' }, stop),
       prev?.done ? h('p', { class: 'which ago' }, `Last week: ${tally(prev)}`) : null),
     open ? h('div', { class: 'two even' }, h('button', { class: 'q', tap: () => doneSet(reps, true) }, 'Last set'), go) : go, lineup(),
@@ -1041,9 +1088,12 @@ function restView() {
     if (left <= 0 && document.visibilityState === 'visible') { if (!rang) { rang = true; if (Date.now() - S.until < 5000) chime(); } go(); }
   };
   ticker = setInterval(tick, 200); paint();
-  const reps = p.kind === 'out' ? `beat ${p.reps}` : p.kind === 'fail' ? `${p.reps} to go` : p.reps == null ? 'pick your reps' : some(p.reps, 'rep');
+  // What to load and how many: big enough to read while you catch your breath.
+  const fact = (n, unit) => h('span', { style: `--len:${n === 'BW' ? 2.8 : String(n).replace('.', '').length + (/\./.test(n) ? .5 : 0)}` }, h('b', { class: 'n' }, String(n)), ' ', h('small', {}, unit)), todo = words => h('span', { class: 'todo' }, words);
+  const load = p.L.body && p.kind !== 'warm' ? fact('BW', 'body weight') : p.weight == null ? todo('Pick a weight') : fact(p.weight, p.kind === 'warm' ? 'lb' : each(p.L.name));
+  const reps = p.reps == null ? todo('Pick your reps') : fact(p.reps, p.kind === 'out' ? 'to beat' : p.kind === 'fail' ? 'to go' : p.reps === 1 ? 'rep' : 'reps');
   return h('div', { class: 'scr split sess resting' }, topBar(), h('div', { class: 'fill lead' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t : ''), h('div', { class: 'ring' }, v, t)), lineup(),
-    h('div', { class: 'next' }, h('div', { class: moveOf(p.L.name) ? 'pic' : null }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', { class: p.L.name.length > 14 ? 'long' : null }, p.L.name), h('p', {}, `${weightText({ ...p.L, weight: p.weight, body: p.L.body && p.kind !== 'warm' })}, ${reps}`)), typeof p.weight === 'number' ? loadBar(p.L.name, p.weight) : null),
+    h('div', { class: 'next' }, h('div', { class: moveOf(p.L.name) ? 'pic' : null }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', { class: p.L.name.length > 14 ? 'long' : null }, p.L.name)), h('p', { class: 'goal' }, load, ' ', reps), typeof p.weight === 'number' ? loadBar(p.L.name, p.weight) : null),
     h('div', { class: 'two' }, h('button', { class: 'q', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'big alt', tap: () => { unlockAudio(); go(); } }, 'Start now')),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo'), swapLink()));
 }
@@ -1180,26 +1230,36 @@ function ledger() {
   return { days, missed, streak, first, week: perWeek.get(iso(now)) || 0 };
 }
 function calendar(D) {
-  const t = new Date(), base = new Date(t.getFullYear(), t.getMonth() + month, 1), end = new Date(base.getFullYear(), base.getMonth() + 1, 1), now = today(), up = due(), over = !up, TRAIN = train(), done = trained(), box = h('div', { class: 'cal' });
+  const t = new Date(), base = new Date(t.getFullYear(), t.getMonth() + month, 1), end = new Date(base.getFullYear(), base.getMonth() + 1, 1), now = today(), next = coming(), last = [...next.keys()].sort().at(-1) || '', box = h('div', { class: 'cal' });
   ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].forEach(n => box.append(h('span', { class: 'dow' }, n)));
   for (let d = monday(base); d < end; d = addDays(d, 1)) {
     if (d < base) { box.append(h('span', {})); continue; }
-    const k = iso(d), on = D.days.get(k), lifted = on?.workouts.length, slot = TRAIN.indexOf((d.getDay() + 6) % 7), planned = !over && (k === now && up.why === 'missed' || k >= now && slot >= 0 && slot < days().length && !served(done.get(slot + 1), d)); // on a day off, a missed workout is planned for today
-    const state = lifted ? 'lifted' : D.missed.has(k) ? 'missed' : planned ? 'planned' : '', words = [lifted && 'lifted', on?.cardio.length && 'cardio', state === 'missed' && 'missed', state === 'planned' && 'planned'].filter(Boolean).join(', ');
-    const kids = [h('b', {}, String(d.getDate())), h('i', { 'aria-hidden': 'true' }, state === 'missed' ? '\u00d7' : on?.cardio.length ? '\u25cf' : '')], cls = 'day ' + state + (k === now ? ' now' : '');
+    const k = iso(d), on = D.days.get(k), lifted = on?.workouts.length;
+    const state = lifted ? 'lifted' : D.missed.has(k) ? 'missed' : next.has(k) ? 'planned' : '', words = [lifted && 'lifted', on?.cardio.length && 'cardio', state === 'missed' && 'missed', state === 'planned' && 'planned'].filter(Boolean).join(', ');
+    const kids = [h('b', {}, String(d.getDate())), h('i', { 'aria-hidden': 'true' }, state === 'missed' ? '\u00d7' : on?.cardio.length ? '\u25cf' : ''), k === now && h('em', {}, 'Today')], cls = 'day ' + state + (k === now ? ' now' : '');
     const label = d.toLocaleDateString('en-US', { month: 'long', day: 'numeric' }) + (words ? ', ' + words : '');
-    box.append(on ? h('button', { class: cls, id: 'd' + k, 'aria-label': label, tap: () => dayDetail(d, on) }, kids) : h('span', { class: cls, role: 'img', 'aria-label': label }, kids));
+    box.append(h('button', { class: cls, id: 'd' + k, 'aria-label': label, 'aria-current': k === now ? 'date' : null, tap: () => dayDetail(d) }, kids));
   }
   const go = n => () => { month += n; draw(); }, back = D.first && iso(base) > D.first;
   const key = (cls, mark, word) => h('span', {}, h('span', { class: 'day ' + cls, 'aria-hidden': 'true' }, h('i', {}, mark)), word);
   return h('section', { class: 'card' },
-    h('div', { class: 'mon' }, h('button', { id: 'mprev', class: 'x', 'aria-label': 'Earlier month', disabled: !back, tap: go(-1) }, '\u2039'), h('h2', { 'aria-live': 'polite' }, base.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })), h('button', { id: 'mnext', class: 'x', 'aria-label': 'Later month', disabled: month >= 1, tap: go(1) }, '\u203a')),
+    h('div', { class: 'mon' }, h('button', { id: 'mprev', class: 'x', 'aria-label': 'Earlier month', disabled: !back, tap: go(-1) }, '\u2039'), h('h2', { 'aria-live': 'polite' }, base.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })), h('button', { id: 'mnext', class: 'x', 'aria-label': 'Later month', disabled: month >= 0 && iso(end) > last, tap: go(1) }, '\u203a')),
     box, h('div', { class: 'keys' }, key('lifted', '', 'Lifted'), key('', '\u25cf', 'Cardio'), key('missed', '\u00d7', 'Missed'), key('planned', '', 'Planned')));
 }
-function dayDetail(d, on) {
-  openSheet(d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }),
-    ...on.workouts.flatMap(w => [h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w.week}, day ${w.day}`), h('ul', { class: 'lifts' }, w.rows.map(r => h('li', { class: r[6] === SKIPPED ? 'no' : '' }, h('span', {}, called({ name: r[4], was: r[7] })), h('span', {}, `${r[5]} \u00d7 ${r[6]}`.replace(/^ \u00d7 /, '')))))]),
-    on.cardio.length ? h('ul', { class: 'lifts' }, on.cardio.map(c => h('li', {}, h('span', {}, c.kind), h('span', {}, `${c.minutes} min${c.miles ? `, ${c.miles} mi` : ''}`)))) : '');
+/** One date on the calendar: what you did, what is planned, or when the next workout is. */
+function dayDetail(d) {
+  const k = iso(d), now = today(), D = ledger(), on = D.days.get(k) || { workouts: [], cardio: [] }, next = coming(), plans = next.get(k) || [], head = (w, n, more = '') => h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${plan().weeks}, day ${n}${deload(w) ? ', deload' : ''}${more}`);
+  const did = on.workouts.flatMap(w => [head(w.week, w.day), h('ul', { class: 'lifts' }, w.rows.map(r => h('li', { class: r[6] === SKIPPED ? 'no' : '' }, h('span', {}, called({ name: r[4], was: r[7] })), h('span', {}, `${r[5]} \u00d7 ${r[6]}`.replace(/^ \u00d7 /, '')))))]);
+  const cardio = on.cardio.length ? h('ul', { class: 'lifts' }, on.cardio.map(c => h('li', {}, h('span', {}, c.kind), h('span', {}, `${c.minutes} min${c.miles ? `, ${c.miles} mi` : ''}`)))) : null;
+  const todo = plans.map(x => [x, brief(x.w, x.d)]).filter(([, B]) => B.items.length).flatMap(([x, B]) => [did.length ? h('h3', {}, 'Still to do') : null, head(x.w, x.d, `. ${some(B.items.length, 'lift')}, about ${B.minutes}\u00a0min`),
+    h('ul', { class: 'cards' }, B.items.map(i => h('li', { class: i.main ? 'main' : '' }, figure(i.name, 'mini') || h('div', { class: 'move mini none' }), h('div', {}, h('h2', {}, i.name), h('p', {}, h('b', { class: 'n' }, i.say), ' ', h('span', {}, i.plan)), i.was ? h('p', { class: 'mute' }, `Instead of ${i.was}`) : null)))),
+    x.near ? null : h('p', { class: 'mute' }, 'These weights can still change with the workouts you do before this one.')]);
+  // Nothing on this date: say why, and offer the workout that comes next, or the one that was left open here.
+  const open = turns().find(x => x.why === 'missed' && iso(x.date) === k), after = (open || k >= now || D.missed.has(k)) && [...next.keys()].sort().find(q => open ? next.get(q).some(x => x.d === open.d && x.w === open.w) : q > k && q >= now), x = after && next.get(after).find(x => !open || x.d === open.d), day = after && new Date(after + 'T00:00');
+  const none = did.length || todo.length ? null : [h('p', { style: 'font-size:18px' }, open ? `Day ${open.d} was planned. It is still to do.` : D.missed.has(k) ? 'A workout was planned, but none was logged.' : k < now ? cardio ? 'No lifting.' : 'Nothing logged.' : `No workout planned${k === now ? ' today' : ''}.`),
+    x ? [h('p', { class: 'mute', style: 'margin-top:16px;font-weight:600' }, open ? 'Planned again' : 'Next workout'), h('button', { class: 'opt', tap: () => dayDetail(day) }, h('span', {}, `Day ${x.d}: ${(mains(x.w, x.d)[0] || dayLifts(x.d)[0]).name}`, h('small', {}, after === now ? 'Today' : longDate(day))), h('span', { style: 'flex:none' }, 'Week ' + x.w))] : null];
+  const go = k === now && todo.length; // the home screen has the same workout, ready to start
+  openSheet(longDate(d), ...[did, cardio, todo, none].flat(2).filter(Boolean), h('button', { class: 'big' + (go ? '' : ' alt'), style: 'margin-top:18px', tap: () => { shut(); if (go) { want = { d: plans[0].d, on: now }; view = 'home'; dir = 'bak'; draw(); } } }, go ? 'Go to workout' : 'Close'));
 }
 
 /* ---------- progress: are you on track? ---------- */
@@ -1508,7 +1568,7 @@ function briefing() {
       h('p', { class: 'mute', style: 'font-weight:600;margin-top:10px' }, `Week ${w} of ${plan().weeks}${deload(w) ? ', deload' : ''}`), h('h1', { class: 'wear brief' }, `Day ${d}`), h('p', { class: 'mute', style: 'font-weight:600' }, `${whenText(up)}. ${some(B.items.length, 'lift')}, about ${B.minutes} min`),
       h('ul', { class: 'cards' }, B.items.map(x => {
         const was = w > 1 && x.L && !P.own[x.key] ? lift(x.key, w - 1) : null;
-        return h('li', { class: [x.main ? 'main' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, figure(x.name, 'mini') || h('div', { class: 'move mini none' }), h('div', {}, h('h2', {}, x.name), h('p', {}, h('b', { class: 'n' }, x.say), ' ', x.plan), x.was ? h('p', { class: 'mute' }, `Instead of ${x.was}`) : was?.done ? h('p', { class: 'mute' }, `Last week: ${tally(was)}`) : null), swapButton(x, w, d));
+        return h('li', { class: [x.main ? 'main' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, figure(x.name, 'mini') || h('div', { class: 'move mini none' }), h('div', {}, h('h2', {}, x.name), h('p', {}, h('b', { class: 'n' }, x.say), ' ', h('span', {}, x.plan)), x.was ? h('p', { class: 'mute' }, `Instead of ${x.was}`) : was?.done ? h('p', { class: 'mute' }, `Last week: ${tally(was)}`) : null), swapButton(x, w, d));
       }))), warning(),
     h('button', { class: 'big', tap: () => start(w, d) }, 'Start workout'),
     h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Home')));
@@ -1521,6 +1581,40 @@ function opened(url) {
   view = 'today'; return true;
 }
 
+/* ---------- updates ---------- */
+/* The phone keeps its own copy of the app (sw.js). It looks for a newer one each time the app opens, but what is on screen stays the old one until the next time.
+   This looks right away, waits until the new copy is complete and starts the app again with it. A workout is kept, as it is when you close the app. */
+let news = '', stage = 'idle', settled = 0, renewing = false;
+const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('slow')), ms))]);
+const renewState = () => [{ look: 'busy', get: 'busy', new: 'ok' }[stage] || stage, { idle: 'Check for updates', look: 'Checking', get: 'Updating', ok: 'Up to date', new: 'Updated' }[stage]];
+/** What the update button says, and a line under it when something is in the way. */
+function tellNews(s, text = '') {
+  stage = s; news = text; clearTimeout(settled); if (s === 'ok' || s === 'new') settled = setTimeout(() => tellNews('idle'), 4000);
+  paintAct('renew', renewState()); const e = document.getElementById('news'); if (e) e.textContent = text;
+}
+/** Waits until the newest copy is on the phone and in use. */
+async function fetchNew() {
+  const sw = navigator.serviceWorker, end = Date.now() + 9e4; if (!sw) return;
+  const reg = await sw.getRegistration() || await sw.register('sw.js'); await reg.update();
+  const next = reg.installing || reg.waiting; // neither: it came in earlier, and only this screen is still the old one
+  while (next && next.state !== 'activated' && Date.now() < end) { if (next.state === 'redundant') throw new Error('broken off'); await new Promise(r => setTimeout(r, 250)); }
+}
+async function renew() {
+  if (renewing) return;
+  renewing = true; tellNews('look'); let newest;
+  try {
+    // Half a second at least, so you see that it looked.
+    const [page] = await Promise.all([within(fetch('sw.js', { cache: 'no-store' }).then(r => r.text()), 2e4), new Promise(r => setTimeout(r, 500))]);
+    newest = /VERSION = 'lift-([^']+)'/.exec(page)?.[1];
+    if (newest > RELEASED) {
+      tellNews('get'); await within(fetchNew(), 9e4);
+      if (view === 'settings') { LS.set('renewed', RELEASED); return location.reload(); }
+      tellNews('idle'); // you went on with something else: it is there the next time the app opens
+    } else if (newest) tellNews('ok'); else tellNews('idle', 'Could not check. Try again later.');
+  } catch { tellNews('idle', newest ? 'The new version did not come through. Try again.' : 'No connection. Try again when you have signal.'); }
+  renewing = false;
+}
+
 /* ---------- settings and first connection ---------- */
 function connect() {
   const first = !conn, demo = conn?.demo, u = h('input', { id: 'u', type: 'url', value: conn?.url || '', placeholder: 'https://script.google.com/macros/s/.../exec', autocomplete: 'off', autocapitalize: 'off', spellcheck: false }), k = h('input', { id: 'k', type: 'password', value: conn?.key || '', autocomplete: 'off' }), err = h('p', { class: 'err', role: 'alert', style: 'font-size:17px;margin-top:12px' });
@@ -1528,8 +1622,11 @@ function connect() {
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
   const behind = conn && !demo && tabs.length && script < 4 ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Paste the new script into your spreadsheet, so every set is saved there as you do it.') : null;
+  const [state, words] = syncState(), syncs = h('div', { class: 'acts' },
+    demo ? null : [act('pull', 'sync', pullState(), pull), h('p', { class: 'mute', id: 'sync', 'data-state': state }, words), warning()],
+    act('renew', 'get', renewState(), renew), version(), h('p', { id: 'news', role: 'status' }, news));
   let sure = false, save1;
-  return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : version(), first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
+  return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : syncs, first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
     h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, behind, using, demo ? null : reminders(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
@@ -1553,6 +1650,8 @@ addEventListener('offline', () => { if (conn && !conn.demo) { problem ||= 'offli
 addEventListener('pointerdown', () => { if (S && audio?.state !== 'running') unlockAudio(); }); // after the app was closed, sound needs a touch before it works again
 setInterval(beat, 5000);
 if (S) view = S.phase === 'end' ? 'done' : 'session';
+const renewed = LS.get('renewed', '');
+if (renewed) { localStorage.removeItem('lift.renewed'); if (conn) { view = 'settings'; if (renewed !== RELEASED) tellNews('new'); else news = 'The new version is not ready yet. Try again in a few minutes.'; } }
 if (location.search) { opened(location.href); history.replaceState(null, '', location.pathname); }
 navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) draw(); });
 draw(); loadMoves(); sync();
