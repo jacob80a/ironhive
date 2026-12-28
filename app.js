@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-27 11:24';
+const RELEASED = '2026-12-28 13:48';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -25,9 +25,10 @@ let S = LS.get('session', null);      // the workout in progress
 if (S && S.v !== 2) S = null;         // kept by an older version of the app
 if (S) { S.own ??= {}; S.off ??= {}; }
 let prep = LS.get('prep', null);      // changes to a workout you have not started yet: { tab, week, day, off, own }
-let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders. 4 saves each set as you do it
+let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders. 4 saves each set as you do it. 5 keeps the reminders it sent
 let checked = LS.get('checked', 0);   // when this phone last heard from the sheet
 let alerts = LS.get('push', null);    // while this phone wants reminders: { told }, the last messages the sheet got
+let inbox = LS.get('inbox', []), readTo = LS.get('readto', 0); // the reminders you did not clear yet, as [id, moment, title, message], and the newest one you looked at
 let remindAt = LS.get('remind', { am: '07:00', pm: '20:30', off: 'on' }), pushKey = LS.get('pushkey', '');
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
 let refused = [];                     // entries the sheet would not take: [{ op, message }]
@@ -60,7 +61,7 @@ const s$ = (tag, a) => { const e = document.createElementNS('http://www.w3.org/2
 /** Line drawings for buttons, made for this app. */
 const ICONS = {
   sync: 'M20 10.500A8.200 8.200 0 0 0 5.300 7L3.500 9M3.500 4v5h5M4 13.500A8.200 8.200 0 0 0 18.700 17l1.800-2M20.500 20v-5h-5', get: 'M12 3.500v11.500M6.500 10l5.500 5.500 5.500-5.500M4.500 20.500h15', ok: 'M4 12.500l5.500 5.500L20 6.500',
-  chart: 'M3.500 20.500h17M7 16v-4M12 16V4.500M17 16V8.500', heart: 'M12 20.500C5.800 16 3 12.800 3 9.200A4.700 4.700 0 0 1 12 7a4.700 4.700 0 0 1 9 2.200c0 3.600-2.800 6.800-9 11.300z', cal: 'M4 6h16v14.500H4zM4 11h16M8.500 3.500V8M15.500 3.500V8', dials: 'M3.500 7.500h8M16.500 7.500h4M3.500 16.500h4M12.500 16.500h8M11.500 7.500a2.500 2.500 0 1 0 5 0 2.500 2.500 0 1 0-5 0M7.500 16.500a2.500 2.500 0 1 0 5 0 2.500 2.500 0 1 0-5 0'
+  chart: 'M3.500 20.500h17M7 16v-4M12 16V4.500M17 16V8.500', heart: 'M12 20.500C5.800 16 3 12.800 3 9.200A4.700 4.700 0 0 1 12 7a4.700 4.700 0 0 1 9 2.200c0 3.600-2.800 6.800-9 11.300z', cal: 'M4 6h16v14.500H4zM4 11h16M8.500 3.500V8M15.500 3.500V8', bell: 'M5 17.500h14l-1.800-2.700V10a5.200 5.200 0 0 0-10.400 0v4.800zM10 20.500h4M12 4.800V3', dials: 'M3.500 7.500h8M16.500 7.500h4M3.500 16.500h4M12.500 16.500h8M11.500 7.500a2.500 2.500 0 1 0 5 0 2.500 2.500 0 1 0-5 0M7.500 16.500a2.500 2.500 0 1 0 5 0 2.500 2.500 0 1 0-5 0'
 };
 const icon = k => { const v = s$('svg', { viewBox: '0 0 24 24', class: 'ico i-' + k, 'aria-hidden': 'true' }); v.append(s$('path', { d: ICONS[k] })); return v; };
 /** A button that says how far it is, with a mark that turns while it works and a tick when it is done. */
@@ -281,7 +282,7 @@ function otherwise(id) {
 
 /* ---------- talking to the sheet ---------- */
 /** An older script in the sheet does not know every kind of entry. Those wait on the phone until you paste in the new one. */
-const sendable = o => o.type === 'remind' ? script >= 3 : script >= 2 || o.type === 'lift' || o.type === 'cardio';
+const sendable = o => o.type === 'clear' ? script >= 5 : o.type === 'remind' ? script >= 3 : script >= 2 || o.type === 'lift' || o.type === 'cardio';
 const again = o => refused.some(b => b.op === o), waiting = () => queue.filter(o => sendable(o) && !again(o)).length;
 /** One question to the script. No custom headers: Apps Script only accepts "simple" cross-site requests. */
 async function ask(to, body, ctl = new AbortController()) {
@@ -323,7 +324,7 @@ async function sync(how) {
       const was = ahead();
       grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); if (!j.tab || j.tab === S?.tab) follow(was); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
       garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
-      script = j.can || 1; LS.set('script', script); pushKey = j.push || ''; LS.set('pushkey', pushKey);
+      script = j.can || 1; LS.set('script', script); pushKey = j.push || ''; LS.set('pushkey', pushKey); inbox = j.reminders || []; LS.set('inbox', inbox);
       // The sheet keeps your rest and reminder times. The first time, it gets the ones from this phone.
       const settle = (op, theirs, take) => { if (!sendable(op) || queue.some(o => o.type === op.type)) return; if (theirs) take(theirs); else { queue = [...queue, op]; LS.set('queue', queue); } };
       settle(restsOp(), j.rests, x => { rests = { ...rests, ...x }; LS.set('rests', rests); });
@@ -346,7 +347,7 @@ async function sync(how) {
   if (wanted && !problem) { pulled = Date.now(); setTimeout(paintSync, 3100); }
   wanted = false;
   if (same || problem && problem === before) paintSync(); else { loadMoves(); repaint(); }
-  if (!problem) { askGarmin(how === true ? 9e5 : 18e4); keepAlerts(); badge(); }
+  if (!problem) { askGarmin(how === true ? 9e5 : 18e4); keepAlerts(); plainIcon(); showTapped(); }
 }
 /** The lifts of this workout you have not begun, with what the plan asks for. */
 const ahead = () => !S || S.phase === 'end' ? [] : S.order.filter((k, i) => !S.own[k] && plan().byRow.has(k) && (i > S.at || i === S.at && !S.step && !S.reps[k].length && (S.phase === 'set' || S.phase === 'rest'))).map(k => [k, lift(k, S.week)]);
@@ -390,7 +391,9 @@ function beat() {
 }
 /** Back on screen, or back online. */
 function awake() {
+  plainIcon();
   if (document.visibilityState !== 'visible') return;
+  if (view === 'done' && longOver()) { S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; }
   if (view === 'session' && S) { hold(); draw(); } else if (view === 'home') { date = today(); draw(); } // it may be another day by now
   misses = 0; if (syncing && Date.now() - tried > 4000) fresh(); else if (!syncing && Date.now() - tried > 2000 || problem) sync();
   share();
@@ -1005,12 +1008,12 @@ function home() {
   const W = plan().weeks, live = S && S.phase !== 'end', up = live ? null : upNow(), n = live ? [S.week, S.day] : up && [up.w, up.d];
   const nav = (mark, words, tap) => h('button', { class: 'link', tap }, icon(mark), words), show = v => () => { month = 0; view = v; draw(); };
   const foot = h('div', { class: 'foot nav' }, nav('chart', 'Progress', show('progress')), nav('heart', 'Cardio', show('cardio')), nav('cal', 'All days', pick), nav('dials', 'Settings', show('settings')));
-  const warn = warning();
-  if (!n) return h('div', { class: 'scr split home' }, h('div', { class: 'fill lead' }, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, `All ${W} weeks are logged. For another round, make a fresh copy of the spreadsheet and connect it in Settings.`)), warn, foot);
+  const warn = warning(), note = live ? null : noteCard();
+  if (!n) return h('div', { class: 'scr split home' }, h('div', { class: 'fill lead' }, note, h('h1', {}, 'Program done'), h('p', { class: 'mute' }, `All ${W} weeks are logged. For another round, make a fresh copy of the spreadsheet and connect it in Settings.`)), warn, foot);
   const [w, d] = n, L = agenda(w, d, live ? S : prepFor(w, d)), open = key => S.order.slice(S.at).find(k => k == key);
   return h('div', { class: 'scr home split' },
     h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' },
-      h('div', { class: 'lead' }, hive(w), h('p', { class: 'mute', style: 'font-weight:600' }, `Week ${w} of ${W}${deload(w) ? ', deload' : ''}`),
+      h('div', { class: 'lead' }, note, hive(w), h('div', { class: 'weekrow' }, h('p', { class: 'mute' }, `Week ${w} of ${W}${deload(w) ? ', deload' : ''}`), note ? null : noteButton()),
         h('h1', { class: 'wear' }, `Day ${d}`), live && h('p', { class: 'live', style: 'margin:10px 0 0;align-self:flex-start' }, h('i', { 'aria-hidden': 'true' }), h('span', {}, 'Workout in progress'), h('b', {}, `${Math.max(1, Math.round((Date.now() - S.began) / 6e4))} min`)), up && h('button', { class: 'when', id: 'when', tap: whichDay }, h('span', {}, whenText(up)), h('u', {}, 'Change'))),
       h('ul', { class: 'lifts aside' }, L.map(x => h('li', { class: [x.state === 'done' ? 'k' : x.state === 'off' ? 'no' : '', String(x.key) === flash ? 'fresh' : ''].join(' ').trim() }, live && !moveOf(x.name) ? h('span', {}, called(x)) : h('button', { class: 'see', 'aria-label': live ? `${x.name}, how to` : `${x.name}, how to, swap or skip`, tap: () => live ? showMove(x.name) : liftSheet(x, w, d) }, called(x)), h('span', { class: 'end' }, x.say, live ? open(x.key) && h('button', { class: 'swap', 'aria-label': `Swap ${x.name}`, tap: () => swapNow(open(x.key)) }, 'Swap') : x.state && x.r || x.state === 'done' ? null : swapButton(x, w, d)))),
         live ? null : h('li', { class: 'more' }, h('button', { class: 'see', tap: () => addTo(w, d) }, 'Add an exercise')))),
@@ -1566,10 +1569,48 @@ async function keepAlerts() {
   if (!granted()) { if (canPush()) { alerts = null; LS.set('push', null); } return; } // switched off in the iPhone's settings
   telling = true; try { await tell(); } catch { /* the next check tries again */ } telling = false;
 }
-/** The 1 on the app's icon: today's workout is waiting. */
-function badge() {
-  if (!alerts || !navigator.setAppBadge || !days().length) return;
-  const x = due(); (x && (x.why === 'today' || x.why === 'begun') ? navigator.setAppBadge(1) : navigator.clearAppBadge()).catch(() => {});
+/** A reminder puts a red 1 on the app's icon. Opening the app takes it off. */
+function plainIcon() { if (!conn?.demo) navigator.clearAppBadge?.().catch(() => {}); }
+
+/* ---------- the reminders you got ---------- */
+/* An iPhone forgets a notification once you tap it, and often opens the app without saying which one it was. So the sheet keeps every reminder it sent,
+   and the app shows a new one on the home screen, however you got there. */
+const notesNow = () => { const off = new Set(queue.filter(o => o.type === 'clear').flatMap(o => o.ids)); return inbox.filter(r => !off.has(r[0])).sort((a, b) => b[1] - a[1]); };
+/** The ones from today that you did not look at. Training answers a reminder too. */
+const newNotes = () => { const last = Math.max(0, ...logNow().map(r => r[1])); return notesNow().filter(r => r[1] > readTo && r[1] > last && iso(new Date(r[1])) === today()); };
+const longOver = () => S?.phase === 'end' && Date.now() - (S.ended || 0) > 6 * 36e5;
+function noteTime(t) {
+  const d = new Date(t), at = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  return `${iso(d) === today() ? 'Today' : iso(d) === iso(addDays(new Date(), -1)) ? 'Yesterday' : longDate(d)}, ${at}`;
+}
+function clearNotes(list) {
+  if (list.length) save({ type: 'clear', name: 'the reminders you cleared', ids: list.map(r => r[0]) });
+  tidy(); if (view === 'home') draw();
+}
+/** You saw them, so they also leave the iPhone's own list. */
+async function tidy() {
+  const top = Math.max(readTo, ...inbox.map(r => r[1])); if (top > readTo) { readTo = top; LS.set('readto', readTo); }
+  plainIcon(); try { for (const n of await (await navigator.serviceWorker.ready).getNotifications()) n.close(); } catch { /* this browser keeps no list */ }
+}
+function openNotes() {
+  const list = notesNow(); if (!list.length) return closeSheet();
+  openSheet('Reminders', h('ul', { class: 'notes' }, list.map(r => h('li', {}, h('p', { class: 'mute' }, noteTime(r[1])), h('h3', {}, r[2]), h('p', { class: 'said' }, r[3]),
+    list.length > 1 && h('button', { class: 'swap', 'aria-label': `Clear ${r[2]}`, tap: () => { const y = sheetEl.firstChild.scrollTop; clearNotes([r]); openNotes(); sheetEl.firstChild.style.animation = 'none'; sheetEl.firstChild.scrollTop = y; } }, 'Clear')))),
+    h('button', { class: 'big', tap: () => { clearNotes(notesNow()); closeSheet(); } }, list.length > 1 ? 'Clear all' : 'Clear'));
+  if (list[0][1] > readTo) { tidy(); if (view === 'home') draw(); }
+}
+/** A new reminder, on top of the home screen until you open or clear it. */
+function noteCard() {
+  const list = newNotes(); if (!list.length) return null;
+  return h('div', { class: 'note' }, h('button', { class: 'peek', tap: openNotes }, icon('bell'), h('span', {}, h('b', {}, list[0][2]), h('small', {}, noteTime(list[0][1]) + (list.length > 1 ? `, and ${list.length - 1} more` : '')))), h('button', { class: 'swap', 'aria-label': 'Clear reminder', tap: () => clearNotes(list) }, 'Clear'));
+}
+const noteButton = () => notesNow().length ? h('button', { class: 'swap bell', id: 'bell', tap: openNotes }, icon('bell'), 'Reminders') : null;
+let tapped = 0;
+/** You tapped a notification, and its message is here now. */
+function showTapped() {
+  if (!tapped || Date.now() - tapped > 3e4) { tapped = 0; return; }
+  if (!sheetEl.hidden || view !== 'today' && view !== 'home' || !notesNow().some(r => r[1] > readTo)) return;
+  tapped = 0; openNotes();
 }
 let said = '';
 async function alertsOn() {
@@ -1584,7 +1625,7 @@ async function alertsOn() {
   telling = false; LS.set('push', alerts); if (view === 'settings') draw();
 }
 async function alertsOff() {
-  alerts = null; LS.set('push', null); said = ''; navigator.clearAppBadge?.().catch(() => {}); draw();
+  alerts = null; LS.set('push', null); said = ''; plainIcon(); draw();
   try { const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription(); if (sub) { const off = sub.endpoint; await sub.unsubscribe(); await ask(conn, { push: { off } }); } } catch { /* the push service tells the sheet that this phone is gone */ }
 }
 const hour = t => t === 'off' ? 'Off' : new Date('2000-01-01T' + t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
@@ -1619,8 +1660,10 @@ function briefing() {
 }
 /** A tapped reminder opens the app at ...?go=4, the training day it was about. */
 function opened(url) {
-  const d = +(new URL(url, location.href).searchParams.get('go') || 0); if (!d) return false;
+  const q = new URL(url, location.href).searchParams, d = +(q.get('go') || 0); if (!d && !q.has('note')) return false;
   if (S && S.phase !== 'end') return true; // a workout in progress comes first
+  if (q.has('note')) tapped = Date.now();
+  if (!d) { view = 'home'; return true; }
   if (turns().some(x => x.d === d)) want = { d, on: today() };
   view = 'today'; return true;
 }
@@ -1665,7 +1708,7 @@ function connect() {
   const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories'], ['warm', 'Warm-ups']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); save(restsOp()); }) }, h('span', {}, label), val); });
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
-  const behind = conn && !demo && tabs.length && script < 4 ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Paste the new script into your spreadsheet, so every set is saved there as you do it.') : null;
+  const behind = conn && !demo && tabs.length && script < 5 ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, script < 4 ? 'Paste the new script into your spreadsheet, so every set is saved there as you do it.' : 'Paste the new script into your spreadsheet, so you can read and clear your reminders here.') : null;
   const [state, words] = syncState(), syncs = h('div', { class: 'acts' },
     demo ? null : [act('pull', 'sync', pullState(), pull), h('p', { class: 'mute', id: 'sync', 'data-state': state }, words), warning()],
     act('renew', 'get', renewState(), renew), version(), h('p', { id: 'news', role: 'status' }, news));
@@ -1682,7 +1725,7 @@ function connect() {
       const lost = other && !demo ? [queue.length && `${some(queue.length, 'entry has', 'entries have')} not reached your current spreadsheet yet`, S && S.phase !== 'end' && 'you are in the middle of a workout'].filter(Boolean).join(', and ') : '';
       if (lost && !sure) return really('Switch spreadsheets?', `${lost[0].toUpperCase() + lost.slice(1)}. That will be lost.`, 'Switch', () => { sure = true; save1.click(); }, 'Stay here');
       if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
-      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; shared = ''; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo', 'shared'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; shared = ''; inbox = []; readTo = 0; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo', 'shared', 'inbox', 'readto'].forEach(k => localStorage.removeItem('lift.' + k)); }
       conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }
@@ -1693,11 +1736,12 @@ for (const e of ['pageshow', 'focus', 'online']) addEventListener(e, awake);
 addEventListener('offline', () => { if (conn && !conn.demo) { problem ||= 'offline'; tried = Date.now(); paintSync(); } });
 addEventListener('pointerdown', () => { if (S && audio?.state !== 'running') unlockAudio(); }); // after the app was closed, sound needs a touch before it works again
 setInterval(beat, 5000);
+if (longOver()) { S = null; past = []; LS.set('session', null); LS.set('undo', past); }
 if (S) view = S.phase === 'end' ? 'done' : 'session';
 const renewed = LS.get('renewed', '');
 if (renewed) { localStorage.removeItem('lift.renewed'); if (conn) { view = 'settings'; if (renewed !== RELEASED) tellNews('new'); else news = 'The new version is not ready yet. Try again in a few minutes.'; } }
 if (location.search) { opened(location.href); history.replaceState(null, '', location.pathname); }
-navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) draw(); });
-draw(); loadMoves(); sync();
+navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) { draw(); sync(); } });
+plainIcon(); draw(); loadMoves(); sync();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.().catch(() => {});

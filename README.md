@@ -52,6 +52,7 @@ If the app or your phone is gone, open the app again, enter the URL and key, and
 | Every set, with skipped, swapped and added exercises | Sets |
 | Cardio | Cardio |
 | Rest times in seconds, and reminder times. You can change them here or in the app | App settings |
+| The reminders you got and did not clear yet, 20 at most | Reminders |
 
 To see the URL and key again, run `setup` in Extensions > Apps Script. Only a workout you are in the middle of, and entries waiting for a signal, are on the phone alone.
 
@@ -67,7 +68,7 @@ Nothing is sent for a workout that is done, also when you typed the results into
 
 To turn them on, open the app from your Home Screen, go to Settings and tap **Turn on reminders**. A test arrives right away. Change the times or turn one off in the same place, or in the App settings tab. They may come up to five minutes late, because the sheet looks every five minutes.
 
-An iPhone does not show pictures in the notifications of a web app. Tap one to open that workout at a glance, with every exercise moving.
+A new reminder also stands on top of the home screen, so you can read it after you tap the notification. Tap it to read all of it, or tap **Clear**. The ones you did not clear are under **Reminders** on the home screen. The red number on the app's icon goes away when you open the app.
 
 ## During a workout
 
