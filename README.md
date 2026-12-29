@@ -68,7 +68,7 @@ Nothing is sent for a workout that is done, also when you typed the results into
 
 To turn them on, open the app from your Home Screen, go to Settings and tap **Turn on reminders**. A test arrives right away. Change the times or turn one off in the same place, or in the App settings tab. They may come up to five minutes late, because the sheet looks every five minutes.
 
-A new reminder also stands on top of the home screen, so you can read it after you tap the notification. Tap it to read all of it, or tap **Clear**. The ones you did not clear are under **Reminders** on the home screen. The red number on the app's icon goes away when you open the app.
+A new reminder also stands on top of the home screen, so you can read it after you tap the notification. Tap it to see the workout: the main lifts with their pictures, sets and weights, what comes after, and how long it takes. **Start workout** begins it right there. If you swapped or finished something since the reminder came, you see the plan as it is now. **Clear** takes the reminder away. The ones you did not clear are under **Reminders** on the home screen. The red number on the app's icon goes away when you open the app.
 
 ## During a workout
 

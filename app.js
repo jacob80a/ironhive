@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-28 21:53';
+const RELEASED = '2026-12-29 08:58';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -1410,7 +1410,7 @@ function openSheet(title, ...kids) {
   sheetEl.replaceChildren(h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('div', { class: 'grip' }, h('button', { 'aria-label': 'Close', tap: closeSheet })), h('h2', { class: title.length > 24 ? 'long' : null }, title), ...kids));
   sheetEl.hidden = false; sheetEl.className = ''; sheetEl.style.cssText = '';
   sheetEl.onclick = e => { if (e.target === sheetEl) closeSheet(); };
-  rows([...sheetEl.querySelectorAll('.opt,.cards>li,.lifts li,.days,tbody tr')], 70, false, 22);
+  rows([...sheetEl.querySelectorAll('.opt,.cards>li,.lifts li,.memo-lifts>li,.memo-older>li,.days,tbody tr')], 70, false, 22);
 }
 const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
 /** Closes a sheet by sliding it down. speed: how fast the finger left it, in pixels per millisecond. */
@@ -1888,19 +1888,58 @@ async function tidy() {
   const top = Math.max(readTo, ...inbox.map(r => r[1])); if (top > readTo) { readTo = top; LS.set('readto', readTo); }
   plainIcon(); try { for (const n of await (await navigator.serviceWorker.ready).getNotifications()) n.close(); } catch { /* this browser keeps no list */ }
 }
-function openNotes() {
+/** The names in "A, B and C". A name can hold a comma or an "and" itself, so the names of that day are tried first. */
+function namesIn(text, known) {
+  const out = []; let left = text.trim();
+  while (left) { const n = known.find(k => left.startsWith(k) && /^($|, | and )/.test(left.slice(k.length))) || /^.+?(?=$|, | and )/.exec(left)[0]; out.push(n); left = left.slice(n.length).replace(/^(, | and )/, ''); }
+  return out;
+}
+/** A reminder taken apart, so it can be shown as a plan instead of a text. While its workout is still open, the plan comes from your sheet as it is now.
+    What this does not know stays in said, word for word. */
+function readNote([id, at, title, text]) {
+  const head = title.replace(/^[^\p{L}\p{N}]+/u, ''), d = +(/\bDay (\d)\b/.exec(head) || / off (\d)$/.exec(id) || /^Next is Day (\d)\b/.exec(text) || [])[1] || 0, N = { d, w: 0, of: 0, head: /^Day \d:/.test(head) ? `Day ${d}` : head, min: 0, easy: false, main: [], more: [], said: [], open: null, done: false };
+  const now = d && weekOf(d) || 1, known = agenda(now, d, prepFor(now, d)).flatMap(x => [x.name, x.was]).filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const line of text.split('\n')) {
+    const l = line.replace(/ ?\bAbout (\d+) min\./, (_, m) => { N.min = +m; return ''; }).replace(/ ?\bWeek (\d+) of (\d+)(, a deload: go easy)?\./, (_, w, of, easy) => { N.w = +w; N.of = +of; N.easy = !!easy; return ''; }).trim(), m = /^(.+): ([^,]+), (.+)$/.exec(l);
+    if (!l) continue;
+    if (m) N.main.push({ name: m[1], say: m[2], plan: m[3] });
+    else if (/^Plus /.test(l)) N.more.push(...namesIn(l.slice(5), known));
+    else if (/ is still waiting$|^\d+ lifts? left on /.test(head)) { const [, names, after] = /^(.+?)\.?(?: (You are .+))?$/.exec(l); N.more.push(...namesIn(names, known)); if (after) N.said.push(after); }
+    else N.said.push(l);
+  }
+  const x = turns().find(t => t.d === d && t.date && iso(t.date) <= iso(new Date(at)) && (!N.w || N.w === t.w)), B = x ? brief(x.w, d) : { items: [] };
+  if (B.items.length) {
+    const top = B.items.filter(i => i.main), first = (top.length ? top : B.items).slice(0, 4);
+    Object.assign(N, { open: x, w: x.w, of: plan().weeks, easy: deload(x.w), min: B.minutes, main: first, more: B.items.filter(i => !first.includes(i)).map(i => i.name), left: B.items.length < B.whole });
+  } else N.done = N.w > 0 && N.w <= plan().weeks && dayLifts(d).length > 0 && !brief(N.w, d).items.length;
+  return N;
+}
+/** One lift of a reminder: a picture, the name, the sets, and the weight large enough to read from a step away. */
+function noteLift({ name, say, plan }) {
+  const [, n, unit] = /^([\d./?]+) (.+)$/.exec(say) || [], [sets, ...goal] = plan.split(', ');
+  return h('li', {}, figure(name, 'mini') || h('div', { class: 'move mini none' }), h('div', {}, h('h3', {}, name), h('p', {}, sets, goal.length ? h('b', {}, goal.join(', ')) : null)), h('div', { class: n ? 'lb' : 'lb word' }, n ? [h('b', { class: n.length > 5 ? 'n long' : 'n' }, n), unit] : say));
+}
+/** The reminder you picked, or the newest, as a plan. The others wait below it. */
+function openNotes(pick) {
   const list = notesNow(); if (!list.length) return closeSheet();
-  openSheet('Reminders', h('ul', { class: 'notes' }, list.map(r => h('li', {}, h('p', { class: 'mute' }, noteTime(r[1])), h('h3', {}, r[2]), h('p', { class: 'said' }, r[3]),
-    list.length > 1 && h('button', { class: 'swap', 'aria-label': `Clear ${r[2]}`, tap: () => { const y = sheetEl.firstChild.scrollTop; clearNotes([r]); openNotes(); sheetEl.firstChild.style.animation = 'none'; sheetEl.firstChild.scrollTop = y; } }, 'Clear')))),
-    h('button', { class: 'big', tap: () => { clearNotes(notesNow()); closeSheet(); } }, list.length > 1 ? 'Clear all' : 'Clear'));
+  const r = list.find(x => x[0] === pick) || list[0], N = readNote(r), rest = list.filter(x => x !== r), many = rest.length > 0, live = S && S.phase !== 'end', count = N.main.length + N.more.length, go = f => () => { shut(); f(); };
+  const again = id => { openNotes(id); if (sheetEl.firstChild) sheetEl.firstChild.style.animation = 'none'; }, x = (q, id) => h('button', { class: 'swap', 'aria-label': `Clear ${q[2]}`, tap: () => { clearNotes([q]); again(id); } }, 'Clear');
+  openSheet(N.head, h('div', { class: 'sent' }, icon('bell'), h('p', {}, noteTime(r[1]), many && h('small', {}, `${some(rest.length, 'other')} below`)), many && x(r)),
+    (N.min > 0 || N.w > 0) && h('div', { class: 'facts' }, N.min > 0 && h('p', {}, h('b', { class: 'n' }, N.min), ' min'), count > 0 && h('p', {}, h('b', { class: 'n' }, count), ` ${count === 1 ? 'lift' : 'lifts'}${N.left ? ' left' : ''}`), N.w > 0 && h('p', {}, 'Week ', h('b', { class: 'n' }, N.w), ` of ${N.of}`)),
+    N.done && h('p', { class: 'sign' }, 'This workout is done'), N.easy && h('p', { class: 'sign' }, 'Deload week: go easy'), N.said.map(t => h('p', { class: 'said' }, t)),
+    N.main.length > 0 && h('ul', { class: 'memo-lifts' }, N.main.map(noteLift)), N.more.length > 0 && h('div', { class: 'also' }, N.main.length > 0 && h('p', {}, 'Then'), N.more.map(t => h('span', {}, t))),
+    many && h('ul', { class: 'memo-older' }, rest.map(q => h('li', {}, h('button', { class: 'peek', tap: () => again(q[0]) }, h('b', {}, readNote(q).head), h('small', {}, noteTime(q[1]))), x(q, r[0])))),
+    h('div', { class: 'memo-foot' }, h('button', { class: 'link', tap: () => { clearNotes(notesNow()); closeSheet(); } }, many ? 'Clear all' : 'Clear'),
+      N.open && (!live ? h('button', { class: 'big', tap: go(() => start(N.open.w, N.d)) }, 'Start workout') : S.day === N.d && S.week === N.open.w ? h('button', { class: 'big', tap: go(() => { unlockAudio(); view = 'session'; draw(); }) }, 'Resume workout') : null)));
+  sheetEl.firstChild.classList.add('memo'); if (/^Day \d$/.test(N.head)) sheetEl.firstChild.classList.add('memo-day');
   if (list[0][1] > readTo) { tidy(); if (view === 'home') draw(); }
 }
 /** A new reminder, on top of the home screen until you open or clear it. */
 function noteCard() {
   const list = newNotes(); if (!list.length) return null;
-  return h('div', { class: 'note' }, h('button', { class: 'peek', tap: openNotes }, icon('bell'), h('span', {}, h('b', {}, list[0][2]), h('small', {}, noteTime(list[0][1]) + (list.length > 1 ? `, and ${list.length - 1} more` : '')))), h('button', { class: 'swap', 'aria-label': 'Clear reminder', tap: () => clearNotes(list) }, 'Clear'));
+  return h('div', { class: 'note' }, h('button', { class: 'peek', tap: () => openNotes() }, icon('bell'), h('span', {}, h('b', {}, list[0][2]), h('small', {}, noteTime(list[0][1]) + (list.length > 1 ? `, and ${list.length - 1} more` : '')))), h('button', { class: 'swap', 'aria-label': 'Clear reminder', tap: () => clearNotes(list) }, 'Clear'));
 }
-const noteButton = () => notesNow().length ? h('button', { class: 'swap bell', id: 'bell', tap: openNotes }, icon('bell'), 'Reminders') : null;
+const noteButton = () => notesNow().length ? h('button', { class: 'swap bell', id: 'bell', tap: () => openNotes() }, icon('bell'), 'Reminders') : null;
 let tapped = 0;
 /** You tapped a notification, and its message is here now. */
 function showTapped() {

@@ -189,8 +189,25 @@ button.tap{background:#ffffff14}
 .note .peek{display:flex;align-items:center;gap:12px;flex:1;min-width:0;min-height:48px;padding-left:12px;text-align:start}.note .peek:active{filter:brightness(1.5)}.note .ico{width:26px;height:26px;color:var(--ok)}
 .note b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:17px;line-height:1.25}.note small{display:block;margin-top:2px;color:#e4d8d2;font-size:15px;font-weight:500}
 .note .swap{min-height:44px;margin:0}
-.notes{list-style:none;margin:0;padding:0}.notes li{padding:14px 0;border-top:1px solid #ffffff24}.notes li:first-child{border:0;padding-top:0}
-#sheet .notes h3{margin:2px 0 6px;font-size:20px;line-height:1.25}#sheet .notes p{margin:0;font-size:15px}#sheet .notes .said{font-size:17px;line-height:1.45;white-space:pre-line}.notes .swap{min-height:44px;margin:12px 0 0;padding:0 20px;font-size:16px}
+/* a reminder, shown as a plan */
+#sheet .memo h2{margin-bottom:6px}#sheet .memo-day h2{font-size:64px}
+#sheet>.memo{max-height:92dvh;padding-bottom:0}
+#sheet .memo p{margin:0}
+.memo .sent{display:flex;align-items:center;gap:8px;min-height:24px;color:var(--mute);font-weight:600}.memo .sent .ico{width:18px;height:18px}.memo .sent .swap{margin-left:auto}.memo .sent small{display:block;font-size:15px;font-weight:500}
+.memo .swap{min-height:44px;margin:0;padding:0 18px;font-size:16px}
+.memo .facts{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 22px;margin-top:10px;color:var(--mute);font-size:17px;font-weight:600}.memo .facts .n{color:var(--ink);font-size:32px;font-style:italic}
+.memo .sign{align-self:flex-start;width:fit-content;padding:6px 14px;background:var(--ok);color:#15110f;font-weight:700}#sheet .memo .sign,#sheet .memo .said{margin-top:12px}.memo .said{font-size:17px;line-height:1.4}
+.memo-lifts,.memo-older{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:8px}
+.memo-lifts li{display:grid;grid-template-columns:62px minmax(0,1fr) auto;gap:10px;align-items:center;min-height:76px;padding:6px 12px 6px 8px;background:#0b0908cc;box-shadow:inset 4px 0 var(--red);clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px)}
+.memo-lifts .move{height:62px}#sheet .memo h3{margin:0;font-size:19px;line-height:1.2;overflow-wrap:anywhere}
+.memo-lifts p{display:flex;flex-wrap:wrap;gap:0 9px;margin-top:3px;font-size:17px;font-weight:600;line-height:1.3}.memo-lifts p b{color:var(--ok)}
+.memo .lb{color:var(--mute);font-weight:600;font-size:15px;line-height:1.1;text-align:center}.memo .lb .n{display:block;color:var(--ink);font-size:40px;font-style:italic}.memo .lb .long{font-size:24px}.memo .word{max-width:72px}
+.memo .also{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;font-size:16px;font-weight:600}.memo .also p{color:var(--mute)}.memo .also span{padding:7px 14px;background:#ffffff1c;line-height:1.2;clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+#sheet .memo .memo-foot{position:sticky;bottom:0;z-index:1;display:flex;gap:10px;align-items:stretch;margin-top:4px;padding:14px 0 calc(18px + env(safe-area-inset-bottom));background:linear-gradient(#1c171500,#1c1715 14px)}
+#sheet .memo-foot .big{flex:1;width:auto;min-width:0;margin:0;white-space:nowrap}.memo-foot .link{flex:none;min-height:56px;padding:0 20px;font-size:17px}.memo-foot .link:only-child{flex:1}
+.memo-older{margin-top:20px}.memo-older li{display:flex;align-items:center;gap:12px;padding-top:8px;border-top:1px solid #ffffff24}.memo-older .peek{flex:1;min-width:0;min-height:48px;text-align:start}.memo-older .peek:active{filter:brightness(1.5)}.memo-older b{display:block;font-size:17px;line-height:1.25}.memo-older small{display:block;margin-top:2px;color:var(--mute);font-size:15px}
+@media (max-width:374px){#sheet .memo-foot .big{font-size:23px}.memo-foot .link{padding:0 12px;font-size:16px}}
+@media (max-height:500px){#sheet .memo-day h2{font-size:42px}.memo .facts{margin-top:4px;font-size:16px}.memo .facts .n{font-size:24px}.memo-lifts,.memo-older{margin-top:10px;gap:6px}.memo-lifts li{grid-template-columns:52px minmax(0,1fr) auto;min-height:60px;padding-block:4px}.memo-lifts .move{height:52px}.memo .lb .n{font-size:32px}#sheet .memo .memo-foot{padding:12px 0 calc(10px + env(safe-area-inset-bottom))}#sheet .memo-foot .big{min-height:52px}.memo-foot .link{min-height:50px}}
 .opt small{display:block;color:var(--mute);font-size:15px;font-weight:500}
 .lifts{list-style:none;margin:16px 0;padding:0}
 .lifts li{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid #ffffff24;font-size:18px;font-weight:600}
