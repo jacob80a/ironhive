@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-28 13:48';
+const RELEASED = '2026-12-28 21:53';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -30,6 +30,7 @@ let checked = LS.get('checked', 0);   // when this phone last heard from the she
 let alerts = LS.get('push', null);    // while this phone wants reminders: { told }, the last messages the sheet got
 let inbox = LS.get('inbox', []), readTo = LS.get('readto', 0); // the reminders you did not clear yet, as [id, moment, title, message], and the newest one you looked at
 let remindAt = LS.get('remind', { am: '07:00', pm: '20:30', off: 'on' }), pushKey = LS.get('pushkey', '');
+let caller = LS.get('caller', { on: false, voice: '' }); // the announcer. Kept on this phone, because every phone has its own voices
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
 let refused = [];                     // entries the sheet would not take: [{ op, message }]
 let view = 'home', syncing = false, problem = '', past = LS.get('undo', []), wake = null, audio = null, ticker = 0, rang = false;
@@ -433,11 +434,10 @@ const restsOp = () => ({ type: 'rests', name: 'Rest times', rests: { ...rests } 
 const garminText = () => !garmin ? '' : garmin.message || 'Cardio from your Garmin is added when you open the app.';
 /** Settings can be drawn again without losing something you are typing or picking. */
 const untouched = () => sheetEl.hidden && !document.activeElement?.matches('input') && ['url', 'key'].every(k => (document.getElementById(k[0])?.value ?? '') === (conn?.[k] || ''));
-const repaint = () => { if (view === 'home' || view === 'done' || view === 'progress' || view === 'today' || view === 'settings' && untouched()) draw(); else paintSync(); };
+const repaint = () => { if (view === 'done' && settle()) return; if (view === 'home' || view === 'done' || view === 'progress' || view === 'today' || view === 'settings' && untouched()) draw(); else paintSync(); };
 /** Sample plan and six weeks of made-up training up to yesterday, for people who have not connected a spreadsheet. Nothing leaves the phone. */
 function demoStart() {
   const G = Array.from({ length: 49 }, () => Array(148).fill('')), over = [1, 2, 0, 3, -1, 2], WEEKS = 21, TRAIN = [0, 1, 3, 4];
-  const shift = d => d <= -2 ? -5 : d === -1 ? -2 : d >= 5 ? 3 : d * 0.5; // the template's own percentages
   for (let w = 0; w < WEEKS; w++) { G[0][1 + w * 7] = 'Week ' + (w + 1); ['Weight', 'Reps per normal set', 'Rep out target', 'Set goal', 'Reps on last set', 'Video', 'Notes'].forEach((t, i) => { G[1][1 + w * 7 + i] = t; }); }
   // One seven-week block: share of the max, reps in normal sets, reps to beat. Each later block is heavier for fewer reps.
   const block = [[.7, 5, 10], [.75, 4, 8], [.8, 3, 6], [.725, 5, 9], [.775, 4, 7], [.825, 3, 5], [.6, 5, 0]], lighter = [[.6, 7, 14], [.65, 6, 12], [.7, 5, 10], [.625, 7, 13], [.675, 6, 11], [.725, 5, 9], [.5, 5, 0]];
@@ -456,7 +456,7 @@ function demoStart() {
       const got = acc ? 11 + (w + r) % 4 : target + over[(w + r) % 6];
       G[r - 1][c + 4] = String(got);
       log.push([logId('4x', w + 1, r), when.getTime() + (17 * 60 + r) * 6e4, w + 1, day, name, weight, [...Array(sets - 1).fill(reps), got].join(', ')]);
-      if (!acc) tm *= 1 + shift(got - target) / 100;
+      if (!acc) tm *= 1 + demoShift(got - target) / 100;
     }
   };
   [[3, 1], [16, 2], [29, 3], [40, 4]].forEach(([r, d]) => { G[r - 1][0] = 'Day ' + d; });
@@ -467,12 +467,15 @@ function demoStart() {
   grid = G;
   cardio = [2, 5, 9, 12, 16, 23, 26, 30, 33, 37, 40, 44].filter(n => gone(addDays(from, n))).map((n, i) => [iso(addDays(from, n)), i % 3 === 2 ? 'Bike' : 'Run', String(22 + i * 3 % 11 + i), (2 + i % 4 * .4).toFixed(1)]);
 }
+/** The template's own percentages: how much a max moves for each rep past the target or short of it. */
+const demoShift = d => d <= -2 ? -5 : d === -1 ? -2 : d >= 5 ? 3 : d * 0.5;
 function demoSync() {
   if (!days().length || !log.length) demoStart();
   queue.forEach(o => {
     if (o.type === 'cardio') { cardio.push([o.date, o.kind, String(o.minutes)]); return; }
     if (o.type !== 'lift') return;
-    const c = 1 + (o.week - 1) * 7, R = grid[o.row - 1]; R[c] = String(o.weight); R[c + 4] = String(o.got.last);
+    const c = 1 + (o.week - 1) * 7, R = grid[o.row - 1], T = / TM$/.test(grid[o.row - 2][0]) && num(R[c + 2]) != null && grid[o.row - 2]; R[c] = String(o.weight); R[c + 4] = String(o.got.last);
+    if (T && T[c + 7]) { const k = T[c] * (1 + demoShift(o.got.last - R[c + 2]) / 100) / T[c + 7]; for (let n = c + 7; n < T.length; n += 7) { T[n] = (T[n] * k).toFixed(2); R[n] = String(Math.round(R[n] * k / 5) * 5); } }
   });
   log = addLifts(log, queue); LS.set('log', log);
   queue = []; LS.set('queue', queue); LS.set('grid', grid); LS.set('cardio', cardio); problem = '';
@@ -514,7 +517,7 @@ function start(week, day) {
   order.forEach(ready);
   past = []; want = null; setPrep(null); skips.forEach(([row, name]) => save({ type: 'skip', tab: S.tab, week, day, row: +row, name, at: Date.now() }));
   if (!order.length) return closeSession();
-  unlockAudio(); keep(); view = 'session'; draw();
+  unlockAudio(); keep(); view = 'session'; opening = [`Day ${day}`, `Week ${week} of ${plan().weeks}`]; draw(); callOut(false, 1100);
 }
 /** Sets out the weight and reps for one exercise of this workout. */
 function ready(key) { const o = S.own[key], L = o || lift(key, S.week); S.wt[key] = o ? o.weight ?? null : L.weight; S.norm[key] = o ? o.reps : L.norm; S.reps[key] = []; }
@@ -548,14 +551,14 @@ function stepOf(i, step) {
 }
 const now = () => stepOf(S.at, S.step);
 function remember() { past.push(JSON.stringify(S)); if (past.length > 40) past.shift(); LS.set('undo', past.slice(-15)); }
-function back() { if (past.length) { const off = S.off; S = JSON.parse(past.pop()); LS.set('undo', past.slice(-15)); for (const k in off) if (!S.off[k]) unskip(+k, off[k], S); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
+function back() { hush(); if (past.length) { const off = S.off; S = JSON.parse(past.pop()); LS.set('undo', past.slice(-15)); for (const k in off) if (!S.off[k]) unskip(+k, off[k], S); if (S.phase === 'rest') S.phase = 'set'; keep(); dir = 'bak'; draw(); } }
 function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name) ? rests.main : p.L.main || p.L.big ? rests.aux : rests.acc; }
-function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; }
+function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; callOut(); }
 function doneSet(reps, stop) {
   remember(); unlockAudio(); tock();
   const p = now(), row = p.L.row;
   if (p.kind === 'out' || p.kind === 'fail') { S.phase = 'count'; S.entry = p.kind === 'out' ? p.L.target : S.reps[row].at(-1) ?? Math.ceil((p.L.target ?? 30) / p.L.lo); keep(); return draw(); }
-  if (p.kind !== 'warm') { S.reps[row].push(reps); hit(); }
+  if (p.kind !== 'warm') { S.reps[row].push(reps); strike(...(tapAt || middle()), 1.1); }
   if (p.last || stop) return endLift(p);
   S.step++; rest(restFor(p)); keep(); draw();
 }
@@ -578,13 +581,13 @@ function finishLift(p, left) {
   S.results = S.results.filter(r => r.row !== row); S.results.push({ row, name: L.name, say: tally(L), t: v.t, ok: v.ok });
   if (L.own) save({ type: 'own', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, instead: L.instead, weight: L.weight, sets, at: Date.now() });
   else save({ type: 'lift', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, weight: L.weight, norm: L.norm, goal: sets.length, got: L.got, reps: sets.at(-1), sets, at: Date.now() });
-  if (v.hit) sparks(L.main ? 90 : 40);
   S.at++; S.step = 0;
   if (S.at >= S.order.length) return finish();
   rest(restFor(p), v); keep(); draw();
+  if (v.hit) soon(230, () => { strike(...middle(app.querySelector('.say')), L.main ? 2.6 : 1.6); blow(L.main ? 2 : 1.2); });
 }
-function finish() { setTimeout(() => sparks(140), 200); S.phase = 'end'; S.ended = Date.now(); keep(); view = 'done'; draw(); }
-function closeSession() { S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; release(); draw(); sync(); share(); }
+function finish() { hush(); S.phase = 'end'; S.ended = Date.now(); keep(); view = 'done'; opening = [`Day ${S.day} done`, some(S.results.length, 'lift')]; draw(); if (calm.matches) drum(); callResults(calm.matches ? 500 : 1700); }
+function closeSession() { hush(); S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; release(); draw(); sync(); share(); }
 
 /* ---------- phone behaviour: screen stays on, timer chimes ---------- */
 async function hold() { try { if (!wake && navigator.wakeLock && document.visibilityState === 'visible') { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); } } catch { /* not supported */ } }
@@ -594,6 +597,7 @@ function unlockAudio() {
     if (navigator.audioSession) navigator.audioSession.type = 'ambient'; // mixes with music instead of stopping it
     audio ??= new (window.AudioContext || window.webkitAudioContext)(); if (audio.state !== 'running') audio.resume();
   } catch { /* silent */ }
+  if (caller.on && !primed) speak(' ', 0);
 }
 /** A soft tick for each of the last three seconds of a rest, much quieter than the chime that follows. */
 function beep() {
@@ -606,6 +610,117 @@ function tock() {
 function chime() {
   try { [0, .18, .36].forEach((d, i) => { const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + d; o.frequency.value = i === 2 ? 1175 : 880; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.4, t + .02); g.gain.exponentialRampToValueAtTime(.0001, t + .16); o.connect(g).connect(audio.destination); o.start(t); o.stop(t + .18); }); } catch { /* silent */ }
   try { navigator.vibrate?.([120, 80, 120]); } catch { /* unsupported */ }
+}
+
+/* ---------- the sound of iron ---------- */
+/* Made on the spot from noise and the tones of struck steel: nothing to download, and no recording of anyone else's.
+   They belong to the animations, so with Reduce Motion on there are none. The timer and the sound of a finished set do not depend on them. */
+let effects = LS.get('effects', true), desk = null, barWas = '';
+/** Where these sounds meet. A limiter keeps several at once from getting too loud. */
+function mixer() {
+  if (desk?.context === audio) return desk;
+  const limit = audio.createDynamicsCompressor(), out = audio.createGain(); limit.threshold.value = -14; limit.knee.value = 6; limit.ratio.value = 12; limit.attack.value = .002; limit.release.value = .12;
+  const b = audio.createBuffer(1, audio.sampleRate, audio.sampleRate), d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  out.gain.value = .9; out.connect(limit).connect(audio.destination); out.noise = b; return desk = out;
+}
+/** Plays only while sound is running. A sound for a stopped app would wait and go off later, long after its picture. */
+function iron(f) { if (effects && !calm.matches && audio?.state === 'running' && document.visibilityState === 'visible') try { f(mixer(), audio.currentTime + .005); } catch { /* silent */ } }
+function swell(out, t, len, vol, rise = .003) { const g = audio.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + rise); g.gain.exponentialRampToValueAtTime(.0001, t + len); g.connect(out); return g; }
+/** Noise through a moving filter: air, scraping, the crack of a blow. */
+function grit(out, t, len, vol, type, from, to, q = .8, rise) {
+  const n = audio.createBufferSource(), f = audio.createBiquadFilter(); n.buffer = out.noise; n.loop = true; f.type = type; f.Q.value = q; f.frequency.setValueAtTime(from, t); f.frequency.exponentialRampToValueAtTime(to, t + len);
+  n.connect(f).connect(swell(out, t, len, vol, rise)); n.start(t, Math.random()); n.stop(t + len + .02);
+}
+/** A tone that drops: the weight behind a blow. A triangle wave, because a phone's speaker cannot play the lowest part. */
+function thud(out, t, len, vol, from, to) {
+  const o = audio.createOscillator(); o.type = 'triangle'; o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + len * .6); o.connect(swell(out, t, len, vol)); o.start(t); o.stop(t + len + .02);
+}
+/** Struck steel: tones that do not fit together, and the high ones die first. */
+function clang(out, t, len, vol, base) {
+  [1, 1.53, 2.34, 3.07, 4.22, 5.51].forEach((k, i) => { const o = audio.createOscillator(), l = len / (1 + i * .55); o.frequency.value = base * k * (.985 + Math.random() * .03); o.connect(swell(out, t, l, vol / (1 + i * .6))); o.start(t); o.stop(t + l + .02); });
+}
+/** The gates: air as they come, the slam, and the scrape when they part. */
+const air = () => iron((o, t) => grit(o, t, .15, .2, 'bandpass', 260, 1500, 1.1, .12));
+const slam = () => iron((o, t) => { thud(o, t, .5, .8, 230, 55); grit(o, t, .28, .9, 'lowpass', 5200, 260); clang(o, t, 1, .3, 214); });
+const pry = () => iron((o, t) => { grit(o, t, .34, .3, 'bandpass', 950, 260, 2.4, .06); clang(o, t, .3, .05, 240); });
+/** Something lands on the screen. power as in strike(). */
+const blow = power => iron((o, t) => { const v = Math.min(1, .35 + power * .3); thud(o, t, .22 + power * .1, .6 * v, 190, 60); grit(o, t, .12 + power * .05, .42 * v, 'lowpass', 2600, 240); clang(o, t, .3 + power * .3, .1 * v, 262); });
+/** One plate after the other, as they land on the bar. A heavy plate sounds lower. */
+const clank = (list, wait) => iron((o, t) => list.forEach((lb, i) => { const at = t + (wait + 455 + i * 85) / 1000, base = { 45: 430, 25: 520, 10: 690, 5: 830, 2.5: 990 }[lb] || 600; clang(o, at, .26, .17, base); grit(o, at, .03, .22, 'highpass', 2600, 2200); thud(o, at, .09, .28, base / 2.4, base / 5); }));
+/** The totals run up like a ratchet, fast at first. */
+const ratchet = ms => iron((o, t) => { for (let i = 0; i < 18; i++) { const at = t + ms / 1000 * (1 - (1 - i / 18) ** (1 / 3)); grit(o, at, .024, .6, 'bandpass', 2400 + i * 60, 1900, 2, .001); } });
+/** The plates of this screen. You hear them when you load the bar for the next set, and otherwise only when the weight changed. */
+function racked(el, wait, loading) {
+  const list = [...el.querySelectorAll('.plate')].map(e => +e.dataset.lb), key = list.join(), other = key !== barWas; if (!key) return false; barWas = key;
+  if (other || loading) clank(list, wait); return other;
+}
+/** The part of Settings about these sounds. */
+const soundSwitch = () => [h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Sound effects'),
+  h('button', { class: 'opt', role: 'switch', id: 'effects', 'aria-checked': String(effects), tap: () => { effects = !effects; LS.set('effects', effects); draw(); if (effects) { unlockAudio(); setTimeout(slam, 120); } } }, h('span', {}, 'Gates, plates and impacts', h('small', {}, 'The timer and the sound of a finished set always stay on')), h('span', {}, effects ? 'On' : 'Off')), h('div', { style: 'height:18px' })];
+
+/* ---------- the announcer ---------- */
+/* Says the next set out loud with a voice that is already on the phone, so it needs no signal. Low and slow, after a deep drum hit.
+   An iPhone only lets an app speak after it spoke once during a tap, so the taps that unlock the sounds also say a word nobody hears. */
+const tts = window.speechSynthesis, DEEP = ['Daniel', 'Rocko', 'Reed', 'Ralph', 'Arthur', 'Aaron', 'Rishi', 'Eddy', 'Fred', 'Google UK English Male', 'Microsoft David', 'Microsoft Guy'];
+let primed = false, calling = 0, saying = null; // saying: the browser may drop a sentence that nothing holds on to
+/** The deep English voices on this phone, best first. Without any of them, the first few English ones. */
+function voices() {
+  const en = (tts?.getVoices() || []).filter(v => /^en\b/i.test(v.lang)), deep = DEEP.map(n => en.find(v => v.name.startsWith(n))).filter(Boolean);
+  return deep.length ? deep : en.slice(0, 6);
+}
+const voiceNow = () => { const all = voices(); return all.find(v => v.voiceURI === caller.voice) || all[0]; };
+const voiceName = v => v ? v.name.replace(/ \(.*| - .*|^(Google|Microsoft) /g, '') : 'Phone voice';
+function speak(text, loud = 1) {
+  if (!tts) return;
+  try {
+    const u = new SpeechSynthesisUtterance(text), v = voiceNow(); if (v) u.voice = v; u.lang = v?.lang || 'en-US'; u.pitch = .5; u.rate = .92; u.volume = loud;
+    u.onstart = () => { primed = true; }; u.onend = u.onerror = () => { if (audio && audio.state !== 'running') audio.resume(); }; // speech can pause the other sounds
+    tts.cancel(); saying = u; tts.speak(u);
+  } catch { /* silent */ }
+}
+function hush() { clearTimeout(calling); try { if (tts?.speaking || tts?.pending) tts.cancel(); } catch { /* silent */ } }
+/** A deep drum with a little grit, right before the voice. */
+function drum() {
+  try {
+    const t = audio.currentTime, out = audio.createGain(); out.gain.value = .7; out.connect(mixer());
+    [[110, 38, .5, .9], [58, 30, .9, .6]].forEach(([from, to, len, vol]) => { const o = audio.createOscillator(), g = audio.createGain(); o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + len * .6); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .006); g.gain.exponentialRampToValueAtTime(.0001, t + len); o.connect(g).connect(out); o.start(t); o.stop(t + len + .02); });
+    const n = audio.createBufferSource(), b = n.buffer = audio.createBuffer(1, audio.sampleRate * .12, audio.sampleRate), d = b.getChannelData(0), f = audio.createBiquadFilter(), g = audio.createGain(); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 3;
+    f.type = 'lowpass'; f.frequency.value = 1500; g.gain.value = .9; n.connect(f).connect(g).connect(out); n.start(t);
+  } catch { /* silent */ }
+}
+const SPOKEN = [[/\bohp\b/gi, 'overhead press'], [/\brdls?\b/gi, 'Romanian deadlift'], [/\bdbs?\b/gi, 'dumbbell'], [/\bbb\b/gi, 'barbell'], [/\bkb\b/gi, 'kettlebell'], [/\bez\b/gi, 'easy'], [/\s*[\/]\s*/g, ' or '], [/\s*[()]\s*/g, ', ']];
+const aloud = name => SPOKEN.reduce((t, [a, b]) => t.replace(a, b), name).replace(/(, )+$/, '').trim();
+/** What the announcer says about a set. brief: only what you need when the rest is over. */
+function callFor(p, brief) {
+  const { L } = p, warm = p.kind === 'warm', say = [], w = L.body && !warm ? 'Body weight' : p.weight == null ? 'Pick your weight' : some(p.weight, 'pound') + (!warm && each(L.name) !== 'lb' ? ' each' : ''), n = p.reps;
+  const fail = p.kind === 'fail' || !warm && L.kind === 'rir' && L.aim === 0 && p.last || p.kind === 'open' && !L.aim;
+  if (!brief && S.step === 0) say.push(aloud(L.name));
+  if (!brief) say.push(warm ? 'Warm-up' : p.last || p.kind === 'out' ? 'Last set' : `Set ${p.n}`);
+  if (p.kind === 'out') say.push('All out!'); else if (fail) say.push('Go to failure!');
+  say.push(w);
+  if (p.kind === 'out') say.push(n ? `Beat ${some(n, 'rep')}` : 'As many reps as you can');
+  else if (p.kind === 'fail') say.push('As many reps as you can', ...(n ? [`${n} to go`] : []));
+  else say.push(n == null ? 'Pick your reps' : some(n, 'rep'));
+  if (!brief && !warm && !fail && L.aim && (p.kind === 'open' || L.kind === 'rir' && p.last)) say.push(`Leave ${L.aim} in the tank`);
+  return say.map(t => /[.!]$/.test(t) ? t : t + '.').join(' ');
+}
+/** Calls out the set that is up. The wait lets the sound of the button or the chime finish first. */
+function callOut(brief, wait = 420) {
+  clearTimeout(calling); if (!caller.on || !tts) return;
+  const id = [S.order[S.at], S.step].join();
+  calling = setTimeout(() => {
+    if (!S || view !== 'session' || S.phase !== 'rest' && S.phase !== 'set' || [S.order[S.at], S.step].join() !== id || document.visibilityState !== 'visible' || brief && tts.speaking) return;
+    drum(); calling = setTimeout(() => speak(callFor(now(), brief)), 260);
+  }, wait);
+}
+/** The part of Settings about the announcer. */
+function announcer() {
+  if (!tts) return null;
+  const put = o => { caller = { ...caller, ...o }; LS.set('caller', caller); }, test = () => { unlockAudio(); drum(); speak('Last set. All out! 225 pounds. Beat 8 reps.'); };
+  return [h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Announcer'),
+    h('button', { class: 'opt', role: 'switch', id: 'caller', 'aria-checked': String(caller.on), tap: () => { put({ on: !caller.on }); draw(); caller.on ? test() : hush(); } }, h('span', {}, 'Call out my next set', h('small', {}, 'Weight and reps when a rest starts and when it ends, and your results after the workout')), h('span', {}, caller.on ? 'On' : 'Off')),
+    caller.on && h('button', { class: 'opt', tap: () => openSheet('Pick a voice', ...voices().map(v => h('button', { class: 'opt', tap: e => { put({ voice: v.voiceURI }); test(); e.currentTarget.parentNode.querySelectorAll('.opt').forEach(b => b.lastChild.textContent = b === e.currentTarget ? 'In use' : 'Hear it'); } }, h('span', {}, voiceName(v)), h('span', {}, v === voiceNow() ? 'In use' : 'Hear it'))), h('button', { class: 'big alt', style: 'margin-top:16px', tap: () => { closeSheet(); draw(); } }, 'Done')) }, h('span', {}, 'Voice'), h('span', {}, voiceName(voiceNow()))),
+    caller.on && h('button', { class: 'opt', tap: test }, h('span', {}, 'Hear it')), h('div', { style: 'height:18px' })];
 }
 
 /* ---------- how a lift is done ---------- */
@@ -909,9 +1024,9 @@ const drawing = (svg, x, y, width, height, fill, rx = 2) => svg.append(s$('rect'
 /** The bar to load: one end of it, heaviest plate first, with the weight on every plate. Large on the set screen, smaller on the rest screen. */
 function loadBar(name, w, where = 'load') {
   if (!BARBELL.test(name) || w == null || w < 45) return null;
-  const ps = platesFor(w), tall = { 45: 60, 25: 52, 10: 44, 5: 38, 2.5: 32 }, W = Math.max(where === 'bar' ? 196 : 250, 28 + ps.length * 29 + 34), v = s$('svg', { viewBox: `0 0 ${W} 60`, preserveAspectRatio: 'xMinYMid meet', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
-  R(-80, 26, 100, 8, '#8f8883'); R(16, 19, 8, 22, '#b7b0ab'); R(24, 23, W - 26, 14, '#cfc9c4', 3);
-  ps.forEach((p, i) => { const x = 28 + i * 29, H = tall[p[0]]; R(x, 30 - H / 2, 27, H, p[1], 4); R(x + 2.5, 34 - H / 2, 1.5, H - 8, '#ffffff66', 1); stamp(v, p, x + 14.5, 30.5, p[0] === 2.5 ? 15 : 18); });
+  const ps = platesFor(w), tall = { 45: 60, 25: 54, 10: 47, 5: 42, 2.5: 37 }, W = Math.max(150, 24 + ps.length * 42 + 14), v = s$('svg', { viewBox: `0 0 ${W} 60`, preserveAspectRatio: 'xMinYMid meet', 'aria-hidden': 'true' }), R = (...a) => drawing(v, ...a);
+  R(-80, 26, 96, 8, '#8f8883'); R(12, 19, 8, 22, '#b7b0ab'); R(20, 23, W - 22, 14, '#cfc9c4', 3);
+  ps.forEach((p, i) => { const x = 24 + i * 42, H = tall[p[0]], g = s$('g', { class: 'plate', style: `--i:${i}`, 'data-lb': p[0] }); v.append(g); drawing(g, x, 30 - H / 2, 40, H, p[1], 5); drawing(g, x + 2.5, 35 - H / 2, 1.5, H - 10, '#ffffff66', 1); stamp(g, p, x + 21, 31, p[0] === 2.5 ? 27 : 34); });
   return h('div', { class: where, role: 'img', 'aria-label': `Load ${plateText(w)}` }, v, h('span', {}, ps.length ? 'each side' : 'just the\u00a0bar'));
 }
 /** When the set on screen began. Kept with the workout, so it goes on counting after the app was closed. */
@@ -955,31 +1070,112 @@ function draw() {
   // Animate only when this is a different screen, not when the same one refreshes.
   const id = f === session ? [S.week, S.day, S.phase, S.order[S.at], S.step].join() : f.name + (conn ? '' : 'first') + (grid.length ? 1 : 0);
   const same = id === shown, tops = same ? [...app.querySelectorAll('.scroll,.col')].map(e => e.scrollTop) : [], focus = same && document.activeElement?.id;
-  if (!same) { el.classList.add(dir === 'bak' ? 'bak' : out ? 'slam' : 'fwd'); if (S?.phase === 'rest' && S.msg) el.classList.add('stamp'); if (out && dir !== 'bak') hit(); }
+  if (!same) { el.classList.add(dir === 'bak' ? 'bak' : out ? 'slam' : 'fwd'); if (S?.phase === 'rest' && S.msg) el.classList.add('stamp'); }
+  const back = dir === 'bak', fresh = p && !same && !back && S.phase === 'set' && S.step === 0 && shown.split(',').length > 4; let wait = 0; // fresh: the next exercise of a workout that is running
   shown = id; dir = 'fwd';
   document.body.className = out ? 'out' : f === session && S.phase === 'rest' ? 'rest' : '';
+  embers = out ? .3 : 0; if (embers) burn();
+  if (!same && opening) wait = gates(...opening); else if (fresh) wait = gates(p.L.name, setName(p));
+  opening = '';
   app.replaceChildren(el);
+  if (!same) arrive(el, back, wait); else if (f === session && racked(el, 0)) el.classList.add('rerack'); if (f === session) growBars(el); else filled = {};
   if (same) el.querySelectorAll('.scroll,.col').forEach((e, i) => { if (tops[i]) e.scrollTop = tops[i]; });
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   flash = '';
   if (f === session) hold();
 }
 
-/* ---------- impact effects ---------- */
-const calm = matchMedia('(prefers-reduced-motion: reduce)');
-function hit() { if (calm.matches) return; const e = h('div', { class: 'hit' }); document.body.append(e); setTimeout(() => e.remove(), 420); }
-/** Grinder sparks when you match or beat a target. */
-function sparks(n) {
-  if (calm.matches) return;
-  const c = document.getElementById('fx'), g = c.getContext('2d'), q = Math.min(2, devicePixelRatio || 1), W = c.width = innerWidth * q, H = c.height = innerHeight * q;
-  const P = Array.from({ length: n }, () => { const a = -Math.PI / 2 + (Math.random() - .5) * 2.6, v = (5 + Math.random() * 15) * q; return { x: W / 2 + (Math.random() - .5) * W * .3, y: H * .3, vx: Math.cos(a) * v, vy: Math.sin(a) * v, l: 1, d: .012 + Math.random() * .022 }; });
-  let last = performance.now();
-  (function step(t) {
-    const k = Math.min(3, (t - last) / 16.7) || 1; last = t; g.clearRect(0, 0, W, H); g.lineCap = 'round'; let live = 0;
-    for (const p of P) { if (p.l <= 0) continue; live++; p.vy += .55 * q * k; const x = p.x, y = p.y; p.x += p.vx * k; p.y += p.vy * k; p.l -= p.d * k; g.globalAlpha = Math.max(0, p.l); g.strokeStyle = p.l > .6 ? '#fff3d6' : p.l > .3 ? '#ffb84d' : '#ff4a2e'; g.lineWidth = 2.4 * q; g.beginPath(); g.moveTo(x - p.vx, y - p.vy); g.lineTo(p.x, p.y); g.stroke(); }
-    if (live) requestAnimationFrame(step); else g.clearRect(0, 0, W, H);
-  })(last);
+/* ---------- motion ---------- */
+/* One idea everywhere: iron that is struck. Things land hard, glow, and cool down. Every hit answers something you did or something that just ended.
+   Nothing here changes what a screen says, and with Reduce Motion on in the iPhone's settings none of it runs. */
+const calm = matchMedia('(prefers-reduced-motion: reduce)'), EASE = 'cubic-bezier(.16,1,.3,1)';
+const fx = document.getElementById('fx'), brush = fx.getContext('2d'), bits = [], rings = [];
+let frameId = 0, lastFrame = 0, embers = 0, tapAt = null, opening = '', filled = {};
+const rnd = (a, b) => a + Math.random() * (b - a);
+function burn() { if (!frameId && !calm.matches) { lastFrame = performance.now(); frameId = requestAnimationFrame(frame); } }
+/** Draws everything that flies: sparks, chips of steel, embers and shock waves. Stops by itself when nothing is left. */
+function frame(t) {
+  const q = Math.min(2, devicePixelRatio || 1), W = innerWidth, H = innerHeight, k = Math.min(3, (t - lastFrame) / 16.7) || 1, g = brush; lastFrame = t;
+  if (fx.width !== Math.round(W * q) || fx.height !== Math.round(H * q)) { fx.width = Math.round(W * q); fx.height = Math.round(H * q); }
+  g.setTransform(q, 0, 0, q, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, W, H); g.lineCap = 'round';
+  if (embers && bits.length < 90 && Math.random() < embers * k) bits.push({ kind: 'ember', x: rnd(0, W), y: H + 6, vx: rnd(-.4, .4), vy: rnd(-2.6, -1.1), l: 1, d: rnd(.004, .009), r: rnd(1, 2.6), s: rnd(0, 6) });
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i]; r.t += k / r.life; if (r.t >= 1) { rings.splice(i, 1); continue; } if (r.t < 0) continue;
+    const out = 1 - (1 - r.t) ** 3, R = r.from + (r.to - r.from) * out; g.globalAlpha = (1 - r.t) ** 1.6 * r.a; g.strokeStyle = r.t < .25 ? '#fff3d6' : '#ff7a3c'; g.lineWidth = r.w * (1 - r.t) + .5; g.lineJoin = 'round'; g.beginPath();
+    for (let n = 0; n < 6; n++) { const v = Math.PI / 3 * n - Math.PI / 2; g[n ? 'lineTo' : 'moveTo'](r.x + R * Math.cos(v), r.y + R * Math.sin(v)); } g.closePath(); g.stroke();
+  }
+  for (let i = bits.length - 1; i >= 0; i--) {
+    const p = bits[i]; p.l -= p.d * k; if (p.l <= 0 || p.y > H + 30) { bits.splice(i, 1); continue; }
+    if (p.kind === 'ember') { p.s += .08 * k; p.x += (p.vx + Math.sin(p.s) * .5) * k; p.y += p.vy * k; g.globalAlpha = Math.min(1, p.l * 1.4) * (.55 + .45 * Math.sin(p.s * 3)); g.fillStyle = p.l > .6 ? '#ffd9a0' : '#ff6a35'; g.beginPath(); g.arc(p.x, p.y, p.r, 0, 7); g.fill(); continue; }
+    const f = p.kind === 'chip' ? .985 : .97; p.vx *= f ** k; p.vy = p.vy * f ** k + (p.kind === 'chip' ? .5 : .38) * k; p.x += p.vx * k; p.y += p.vy * k; g.globalAlpha = Math.min(1, p.l * 1.6);
+    if (p.kind === 'chip') { p.s += p.spin * k; const co = Math.cos(p.s) * p.r, si = Math.sin(p.s) * p.r; g.fillStyle = p.l > .75 ? '#ff8a4a' : '#5d534d'; g.beginPath(); g.moveTo(p.x + co, p.y + si); g.lineTo(p.x - si * .6, p.y + co * .6); g.lineTo(p.x - co, p.y - si); g.fill(); }
+    else { g.strokeStyle = p.l > .6 ? '#fff3d6' : p.l > .3 ? '#ffb84d' : '#ff4a2e'; g.lineWidth = p.r; g.beginPath(); g.moveTo(p.x - p.vx * 1.6, p.y - p.vy * 1.6); g.lineTo(p.x, p.y); g.stroke(); }
+  }
+  if (bits.length || rings.length || embers) frameId = requestAnimationFrame(frame); else { frameId = 0; g.clearRect(0, 0, W, H); }
 }
+/** The whole screen takes the blow. */
+function shake(px) { if (!calm.matches) app.animate([[0, 0], [-1, .5], [.85, -.45], [-.55, .3], [.3, -.15], [0, 0]].map(([x, y]) => ({ transform: `translate3d(${x * px}px,${y * px}px,0)` })), { duration: 170 + px * 14, easing: 'linear' }); }
+/** Iron on iron at one spot. power: about .5 for a tap, 1 for a set, 2 and up for something to be proud of. */
+function strike(x, y, power = 1) {
+  if (calm.matches || document.visibilityState !== 'visible') return;
+  for (let n = Math.round(26 * power); n--;) { const a = rnd(0, 2 * Math.PI), v = rnd(3, 9 + 5 * power); bits.push({ kind: 'spark', x, y, vx: Math.cos(a) * v * 1.25, vy: Math.sin(a) * v - 2.5, l: 1, d: rnd(.018, .045), r: rnd(1.2, 2.6) }); }
+  if (power >= 1) for (let n = Math.round(6 * power); n--;) { const a = rnd(-Math.PI, 0), v = rnd(4, 11); bits.push({ kind: 'chip', x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, l: 1, d: rnd(.012, .02), r: rnd(2.5, 6), s: rnd(0, 6), spin: rnd(-.3, .3) }); }
+  const reach = Math.max(innerWidth, innerHeight) * Math.min(.75, .16 + power * .18);
+  rings.push({ x, y, from: 14, to: reach, t: 0, life: 26 + power * 6, w: 3 + power * 4, a: .9 }); if (power >= 2) rings.push({ x, y, from: 8, to: reach * .7, t: -.18, life: 34, w: 5, a: .6 });
+  if (power >= 1) shake(2.5 + power * 2.5); if (power >= 1.5) { const e = h('div', { class: 'flash', style: `--x:${x}px;--y:${y}px` }); document.body.append(e); setTimeout(() => e.remove(), 460); }
+  burn();
+}
+const middle = e => { const r = e?.getBoundingClientRect(); return r?.width ? [r.left + r.width / 2, r.top + r.height / 2] : [innerWidth / 2, innerHeight / 2]; };
+/** Later, but only while the same screen is still there. */
+const soon = (ms, f) => { const at = shown; setTimeout(() => { if (shown === at) f(); }, ms); };
+/** Two slabs of steel slam shut over the screen, carry a few words, and pull apart. A tap opens them at once and presses nothing behind them. Returns how long they cover the screen. */
+function gates(words, small) {
+  document.querySelector('.gates')?.remove(); if (calm.matches || document.visibilityState !== 'visible') return 0;
+  const e = h('div', { class: 'gates', 'aria-hidden': 'true' }, h('i', {}), h('i', {}), h('u', {}), h('p', {}, h('b', { class: words.length > 22 ? 'longer' : words.length > 10 ? 'long' : null }, words), small && h('span', {}, small)));
+  e.addEventListener('pointerdown', () => e.remove()); document.body.append(e);
+  setTimeout(air, 50); setTimeout(() => { if (e.isConnected) { strike(innerWidth / 2, innerHeight / 2, 2); slam(); } }, 200); setTimeout(() => e.isConnected && pry(), 640); setTimeout(() => e.remove(), 1000); return 640;
+}
+/** Rows come in one after the other, the way plates go on a bar. */
+function rows(list, wait = 0, back = false, step = 32) {
+  if (calm.matches) return;
+  list.filter(e => { const r = e.getBoundingClientRect(); return r.height && r.top < innerHeight && r.bottom > 0; }).slice(0, 16).forEach((e, i) => e.animate([{ opacity: 0, transform: `translateX(${back ? -38 : 38}px) skewX(${back ? 5 : -5}deg)` }, { opacity: 1, transform: 'none' }], { duration: 380, delay: wait + i * step, easing: EASE, fill: 'backwards' }));
+}
+/** A card of the Progress screen comes alive: lines are drawn, bars rise, days turn over. */
+function light(card) {
+  if (!card || calm.matches) return; card.classList.remove('wait', 'lit'); card.offsetWidth; card.classList.add('lit');
+  card.querySelectorAll('.cal .day').forEach((d, i) => d.animate([{ opacity: 0, transform: 'perspective(200px) rotateX(-90deg)', filter: 'brightness(2.4)' }, { opacity: 1, transform: 'none', filter: 'brightness(1.5)', offset: .6 }, { opacity: 1, transform: 'none', filter: 'none' }], { duration: 420, delay: i * 13, easing: 'ease-out', fill: 'backwards' }));
+}
+/** What a screen does when it appears. */
+function arrive(el, back, wait) {
+  if (calm.matches) return;
+  if (wait) el.style.setProperty('--wait', wait + 'ms');
+  const $ = q => [...el.querySelectorAll(q)];
+  if (view === 'session' && S) {
+    if (!back && S.phase === 'set') soon(wait + 210, () => { const power = document.body.className === 'out' ? 1.7 : .7; strike(...middle(el.querySelector('.pair')), power); blow(power); });
+    if (!back) racked(el, wait, S.phase === 'rest');
+  } else {
+    if (!wait) { const s = h('i', { class: 'seam' + (back ? ' back' : ''), 'aria-hidden': 'true' }); document.body.append(s); setTimeout(() => s.remove(), 520); }
+    rows($('.lifts li,.opt,.act,.cards>li,.seg,.g2>div,.tiles>div'), wait + 50, back); if (el.matches('.results')) parade(el, wait);
+  }
+  $('.hive polygon').forEach((p, i) => { for (const e of [p, p.nextElementSibling]) e?.animate([{ opacity: 0, transform: 'scale(.2) rotate(-40deg)' }, { opacity: 1, transform: 'scale(1.14)', offset: .65 }, { opacity: 1, transform: 'none' }], { duration: 380, delay: wait + 30 + i * 22, easing: 'ease-out', fill: 'backwards' }); });
+  const cards = $('.prog .card'); if (cards.length && window.IntersectionObserver) {
+    const see = new IntersectionObserver(list => list.forEach(x => { if (x.isIntersecting) { see.unobserve(x.target); light(x.target); } }), { threshold: .12 });
+    cards.forEach(x => { x.classList.add('wait'); see.observe(x); });
+  }
+}
+/** The bars at the top grow from where they were. */
+function growBars(el) {
+  const now = {}; el.querySelectorAll('.bars b').forEach((b, i) => { now[i] = b.style.width; if (filled[i] && filled[i] !== now[i] && !calm.matches) b.animate([{ width: filled[i], filter: 'brightness(2)' }, { width: now[i], filter: 'none' }], { duration: 520, easing: EASE }); }); filled = now;
+}
+const pop = (e, by = 1.22, ms = 260) => { if (e && !calm.matches) e.animate([{ transform: `scale(${by})`, color: '#fff3d6' }, { transform: 'none' }], { duration: ms, easing: EASE }); };
+addEventListener('pointerdown', e => { tapAt = [e.clientX, e.clientY]; }, true);
+/** Large buttons answer with a spark, switches slide over, choices light up. */
+document.addEventListener('click', e => {
+  const b = e.target.closest?.('button'); if (!b || calm.matches || !e.detail) return;
+  if (b.matches('.big') && !b.closest('.sess')) strike(e.clientX, e.clientY, .4);
+  if (b.matches('.seg button')) b.animate([{ filter: 'brightness(2)' }, { filter: 'none' }], { duration: 320 });
+  if (b.matches('[role=switch]')) { const words = b.firstChild.textContent; requestAnimationFrame(() => { const n = [...document.querySelectorAll('[role=switch]')].find(x => x.firstChild.textContent === words), on = n?.getAttribute('aria-checked') === 'true'; n?.lastChild.animate([{ transform: on ? 'translateX(0)' : 'translateX(24px)' }, { transform: on ? 'translateX(24px)' : 'translateX(0)' }], { pseudoElement: '::after', duration: 200, easing: EASE }); if (on) strike(e.clientX, e.clientY, .3); }); }
+}, true);
 
 /* ---------- screens ---------- */
 /** The weeks as a honeycomb, seven to a row. A long program shows the three rows around this week. */
@@ -1032,7 +1228,7 @@ function lineup() {
   })));
 }
 /** Puts a weight or a number of reps on the current set. A set by set lift fills the sets after it that are still empty. */
-function put(k, row, n, v) { if (Array.isArray(S[k][row])) S[k][row] = S[k][row].map((x, i) => i === n || (i > n && x == null) ? v : x); else S[k][row] = v; if (k === 'wt' && S.own[row]) S.own = { ...S.own, [row]: { ...S.own[row], weight: v } }; keep(); draw(); }
+function put(k, row, n, v) { if (Array.isArray(S[k][row])) S[k][row] = S[k][row].map((x, i) => i === n || (i > n && x == null) ? v : x); else S[k][row] = v; if (k === 'wt' && S.own[row]) S.own = { ...S.own, [row]: { ...S.own[row], weight: v } }; keep(); draw(); app.querySelector('.bar,.load')?.classList.add('rerack'); app.querySelectorAll('.pair .n').forEach((n, i) => { if (!i === (k === 'wt')) pop(n); }); }
 function setView() {
   const p = now(), { L } = p, out = p.kind === 'out', free = p.kind === 'work' || p.kind === 'open'; let reps = free ? begun().reps ?? p.reps : p.reps;
   const hard = allOut(p); if (hard) document.body.className = 'out';
@@ -1057,7 +1253,7 @@ function setView() {
       prev?.done ? h('p', { class: 'which ago' }, `Last week: ${tally(prev)}`) : null),
     open ? h('div', { class: 'two even' }, h('button', { class: 'q', tap: () => doneSet(reps, true) }, 'Last set'), go) : go, lineup(),
     h('div', { class: 'foot' }, h('button', { class: 'link', disabled: !past.length, tap: back }, 'Undo'), swapLink(), moveOf(L.name) && h('button', { class: 'link', tap: () => showMove(L.name) }, 'How to'),
-      p.kind === 'warm' ? h('button', { class: 'link', tap: () => { remember(); S.step = warmups(L).length; keep(); draw(); } }, 'Skip warm-up') : null));
+      p.kind === 'warm' ? h('button', { class: 'link', tap: () => { remember(); S.step = warmups(L).length; keep(); draw(); unlockAudio(); callOut(); } }, 'Skip warm-up') : null));
 }
 function countView() {
   const p = now(), { L } = p, left = S.phase === 'left', sets = S.reps[L.row], top = left ? 20 : L.kind === 'total' ? 100 : 60;
@@ -1068,7 +1264,7 @@ function countView() {
     if (end) K.got = outcome(K, all, left ? S.entry : null);
     hint.textContent = (L.kind === 'total' && L.target != null ? `${sum} of ${L.target} reps. ` : '') + (end ? verdict(K).t.replace(/^Logged\.$/, L.target != null && L.kind === 'last' ? `Target was ${L.target}` : '') : ''); keep();
   };
-  const bump = d => () => { S.entry = Math.min(top, Math.max(0, S.entry + d)); paint(); };
+  const bump = d => () => { S.entry = Math.min(top, Math.max(0, S.entry + d)); paint(); pop(n, d > 0 ? 1.16 : .86, 220); };
   btn.addEventListener('click', () => { remember(); unlockAudio(); tock(); counted(p, S.entry); }); paint();
   return h('div', { class: 'scr split sess' }, topBar(), h('div', { class: 'fill set lead' }, h('h1', {}, left ? 'How many reps did you have left?' : 'How many did you get?'), h('p', { class: 'which' }, `${L.name}, ${weightText({ ...L, weight: p.weight }).toLowerCase()}`),
     h('div', { class: 'adj' }, h('button', { 'aria-label': 'One less', tap: bump(-1) }, '\u2212'), n, h('button', { 'aria-label': 'One more', tap: bump(1) }, '+')), hint), btn, lineup(),
@@ -1081,14 +1277,14 @@ function restView() {
   const go = () => { S.phase = 'set'; keep(); draw(); };
   const paint = () => {
     const ms = Math.max(0, S.until - Date.now()), left = Math.ceil(ms / 1000), k = 100 * Math.min(1, ms / (S.total * 1000));
-    if (t.textContent !== clock(left)) t.textContent = clock(left);
+    if (t.textContent !== clock(left)) { t.textContent = clock(left); if (left > 0 && left <= 10 && S.total > 10) pop(t, left <= 3 ? 1.42 : 1.12, left <= 3 ? 420 : 240); }
     arc.style.strokeDasharray = `${k} 100`; arc.style.stroke = left <= 10 ? '#ff4a2e' : ''; return left;
   };
   let beeped = 4;
   const tick = () => {
     const left = paint(); if (left > 3) beeped = 4;
-    if (left > 0 && left < beeped) { beeped = left; if (document.visibilityState === 'visible') beep(); }
-    if (left <= 0 && document.visibilityState === 'visible') { if (!rang) { rang = true; if (Date.now() - S.until < 5000) chime(); } go(); }
+    if (left > 0 && left < beeped) { beeped = left; if (document.visibilityState === 'visible') { beep(); strike(...middle(v), .25); shake(4 - left); } }
+    if (left <= 0 && document.visibilityState === 'visible') { if (!rang) { rang = true; if (Date.now() - S.until < 5000) { chime(); callOut(true, 650); strike(...middle(v), 1.8); } } go(); }
   };
   ticker = setInterval(tick, 200); paint();
   // What to load and how many: big enough to read while you catch your breath.
@@ -1097,16 +1293,116 @@ function restView() {
   const reps = p.reps == null ? todo('Pick your reps') : fact(p.reps, p.kind === 'out' ? 'to beat' : p.kind === 'fail' ? 'to go' : p.reps === 1 ? 'rep' : 'reps');
   return h('div', { class: 'scr split sess resting' }, topBar(), h('div', { class: 'fill lead' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t : ''), h('div', { class: 'ring' }, v, t)), lineup(),
     h('div', { class: 'next' }, h('div', { class: moveOf(p.L.name) ? 'pic' : null }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', { class: p.L.name.length > 14 ? 'long' : null }, p.L.name)), h('p', { class: 'goal' }, load, ' ', reps), typeof p.weight === 'number' ? loadBar(p.L.name, p.weight) : null),
-    h('div', { class: 'two' }, h('button', { class: 'q', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'big alt', tap: () => { unlockAudio(); go(); } }, 'Start now')),
-    h('div', { class: 'foot' }, h('button', { class: 'link', tap: back }, 'Undo'), swapLink()));
+    h('button', { class: 'big alt go', tap: () => { unlockAudio(); go(); } }, 'Start next set'),
+    h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'link', tap: back }, 'Undo'), swapLink()));
 }
+
+/* ---------- the results after a workout ---------- */
+/* Every number comes from what you logged or from the sheet. A new max is the one the sheet worked out, so it appears once the sheet has answered. */
+const one = n => (Math.round(n * 10) / 10).toLocaleString('en-US');
+/** Whether the plan sets a bar for this lift that you can reach or miss. */
+const aims = L => !L.own && !L.easy && (['all', 'good', 'each'].includes(L.kind) || (L.kind === 'last' || L.kind === 'total' ? L.target : L.tm ? L.aim : null) != null);
+/** The most this lift showed before this week and what it shows now, or null when it is no record. The first time there is nothing to beat. */
+function record(row, w) {
+  const t = story(row), v = t.weeks[w - 1].value, was = Math.max(0, ...t.weeks.slice(0, w - 1).map(x => x.value ?? 0));
+  return t.mode === 'max' || t.body || !was || v == null || Math.round(v) <= Math.round(was) ? null : { v, was, est: t.mode === 'est' };
+}
+/** Everything there is to say about each exercise of the workout that just ended. */
+function scores() {
+  return S.results.map(r => {
+    const x = S.own[r.row] ? null : plan().byRow.get(+r.row), L = x && lift(x.row, S.week), out = { ...r, aim: false, hit: false, top: false, best: null, max: null, next: null }; if (!L?.done) return out;
+    const v = verdict(L), waits = queue.some(o => o.type === 'lift' && o.row === x.row && o.week === S.week && (o.tab || tab()) === tab()), more = S.week < plan().weeks, at = w => num(cell(x.row - 1, plan().cols(x.head, w).weight));
+    out.aim = aims(L); out.hit = !!v.hit; out.top = out.hit && (margin(L) > 0 || ['all', 'good', 'each'].includes(L.kind)); out.best = record(x.row, S.week);
+    if (x.tm && at(S.week)) out.max = { from: at(S.week), to: waits ? null : more && at(S.week + 1) || at(S.week), waits, unit: each(L.name) };
+    else if (!x.tm && v.hit && more && !waits && typeof L.planned === 'number') { const to = lift(x.row, S.week + 1).planned; if (typeof to === 'number' && to > L.planned) out.next = { to, by: to - L.planned, unit: each(L.name) }; }
+    return out;
+  });
+}
+/** S: every target reached and at least half of them beaten. A: every target reached. B: at least half. C: fewer. Lifts you left open count, lifts you skipped do not. */
+function rank(list) {
+  const left = S.order.slice(S.at).filter(k => !S.own[k] && plan().byRow.has(+k) && aims(lift(+k, S.week))).length, aimed = list.filter(r => r.aim), hit = aimed.filter(r => r.hit).length, top = aimed.filter(r => r.top).length, of = aimed.length + left;
+  return { hit, of, over: aimed.filter(r => r.hit && margin(lift(+r.row, S.week)) > 0).length, mark: !of ? '' : hit < of ? hit * 2 >= of ? 'B' : 'C' : top * 2 >= of ? 'S' : 'A' };
+}
+/** The rank as a forged badge. A workout without targets gets a check mark. */
+function badge(mark) {
+  const v = s$('svg', { viewBox: '0 0 120 132', class: 'badge r' + (mark || 0), role: 'img', 'aria-label': mark ? 'Rank ' + mark : 'Done' }), hex = r => 'M' + [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return (60 + r * Math.cos(a)).toFixed(1) + ' ' + (66 + r * Math.sin(a)).toFixed(1); }).join('L') + 'z';
+  v.append(s$('path', { d: hex(62), class: 'rim' }), s$('path', { d: hex(54), class: 'face' }), s$('path', { d: hex(46), class: 'line' }));
+  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2; v.append(s$('circle', { cx: 60 + 56.5 * Math.cos(a), cy: 66 + 56.5 * Math.sin(a), r: 2.2, class: 'bolt' })); }
+  if (mark) { const t = s$('text', { x: 58, y: 95, 'text-anchor': 'middle' }); t.textContent = mark; v.append(t); } else v.append(s$('path', { d: 'M37 68 53 84 85 48', class: 'tick' }));
+  return v;
+}
+/** A number that runs up, or down, to its value. */
+function roll(e, from, to, ms, say = comma) {
+  const t0 = performance.now(), f = t => { const k = Math.min(1, Math.max(0, (t - t0) / ms)); e.textContent = say(k < 1 ? from + (to - from) * (1 - (1 - k) ** 3) : to); if (k < 1 && e.isConnected) requestAnimationFrame(f); }; f(t0);
+}
+/** The training max as a power bar toward the next round number. ready() shows it as it was, play() lets the change happen. */
+function meter(M) {
+  const { from } = M, to = M.to ?? from, size = Math.max(from, to) >= 150 ? 25 : 10, lo = Math.floor(to / size) * size, share = v => Math.min(100, Math.max(0, (v - lo) / size * 100)), by = Math.round((to - from) * 10) / 10, up = by > 0, past = up && from < lo;
+  const a = share(Math.min(from, to)), b = share(Math.max(from, to)), base = h('i', { style: `width:${a}%` }), move = h('i', { class: up ? 'up' : 'down', style: `left:${a}%;width:${by ? b - a : 0}%` }), n = h('b', { class: 'n' }, one(to));
+  const tag = by ? h('em', { class: up ? 'up' : 'down' }, `${up ? '+' : '\u2212'}${one(Math.abs(by))} lb`) : null;
+  const e = h('div', { class: 'max' + (M.waits ? ' waits' : '') }, h('div', { class: 'track', 'aria-hidden': 'true' }, base, move), h('p', {}, h('span', {}, n, ` ${M.unit} max `, tag), h('span', { class: 'mute' }, M.waits ? 'New max on its way' : past ? `Past ${lo}!` : `${one(lo + size - to)} lb below ${lo + size}`)));
+  const began = past ? 100 - Math.min(100, (lo - from) / size * 100) : a; // where the bar stood before a round number was passed
+  if (by) e.ready = () => { n.textContent = one(from); base.style.width = began + '%'; };
+  if (by) e.play = () => {
+    base.style.width = a + '%';
+    const ms = past ? 1300 : 850, t = { duration: ms, easing: 'cubic-bezier(.3,0,.1,1)' }; roll(n, from, to, ms, one);
+    if (past) { base.animate([{ width: began + '%' }, { width: '100%', filter: 'none', offset: .5 }, { width: '100%', filter: 'brightness(2.4)', offset: .6 }, { width: '0%', offset: .61 }, { width: '0%' }], { duration: ms }); move.animate([{ transform: 'scaleX(0)' }, { transform: 'scaleX(0)', offset: .61 }, { transform: 'none' }], { duration: ms }); }
+    else if (up) move.animate([{ transform: 'scaleX(0)', filter: 'brightness(2.4)' }, { transform: 'none', filter: 'none' }], t);
+    else move.animate([{ filter: 'brightness(2.4)' }, { filter: 'none' }], t);
+    tag.animate([{ opacity: 0, transform: 'scale(2.2)' }, { opacity: 1, transform: 'none' }], { duration: 260, delay: ms - 120, easing: EASE, fill: 'backwards' });
+    if (up) setTimeout(() => { if (!e.isConnected) return; const r = move.getBoundingClientRect(); if (r.top < innerHeight) { strike(r.right, r.top + r.height / 2, past ? 1.5 : .8); tock(); } }, ms - 60);
+  };
+  return e;
+}
+/** One exercise on the results screen. */
+function score(r) {
+  const m = r.max && meter(r.max), li = h('li', { 'data-row': r.row }, h('div', {}, h('span', {}, r.name), h('span', {}, r.say.replace(/ \u00d7 /g, '\u00a0\u00d7\u00a0'))), h('p', { class: 'mute' }, r.t), m,
+    r.next ? h('p', { class: 'gain' }, h('em', { class: 'up' }, `+${one(r.next.by)} lb`), ` Next time ${one(r.next.to)} ${r.next.unit}`) : null,
+    r.best ? h('p', { class: 'gain' }, h('em', { class: 'new' }, 'New best'), r.best.est ? ` Est. 1-rep max ${comma(r.best.v)} lb, was ${comma(r.best.was)}` : ` ${one(r.best.v)} lb, was ${one(r.best.was)}`) : null);
+  li.play = m?.play; li.ready = m?.ready; li.sign = JSON.stringify([r.max, r.next]); return li;
+}
+/** What is on the results screen apart from the numbers the sheet still has to work out. */
+const resultSign = list => JSON.stringify([list.map(r => [r.row, r.say, r.t, r.best]), refused.length, problem === 'offline' ? '' : problem, upAfter()?.w, upAfter()?.d]);
+const upAfter = () => due(addDays(new Date(), 1));
 function done() {
-  const min = Math.max(1, Math.round(((S.ended || Date.now()) - S.began) / 60000)), n = due(addDays(new Date(), 1));
-  return h('div', { class: 'scr home split' }, h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: 'margin-top:24px' }, `Day ${S.day} done`), h('p', { class: 'mute', style: 'font-weight:600;margin-top:6px' }, `${min} min, ${S.results.length} ${S.results.length === 1 ? 'lift' : 'lifts'}`),
-      n && h('p', { class: 'mute' }, n.why === 'missed' ? `Still to do this week: week ${n.w}, day ${n.d}` : `Next: week ${n.w}, day ${n.d}${n.date ? ', ' + dayName(n.date) : ''}`)),
-    h('ul', { class: 'lifts aside' }, S.results.map(r => h('li', { style: 'display:block' }, h('div', { style: 'display:flex;justify-content:space-between' }, h('span', {}, r.name), h('span', {}, r.say)), h('p', { class: 'mute', style: 'font-weight:500;font-size:16px' }, r.t))), h('li', { class: 'more' }, h('button', { class: 'see', tap: addNow }, 'Add an exercise')))),
-    warning(),
-    h('button', { class: 'big', tap: closeSession }, 'Finish'), syncLine());
+  const list = scores(), R = rank(list), min = Math.max(1, Math.round(((S.ended || Date.now()) - S.began) / 60000)), n = upAfter(), rows = logNow(), sum = pounds(S.week, S.day, rows), before = Array.from({ length: S.week - 1 }, (_, i) => pounds(i + 1, S.day, rows)), most = sum && Math.max(0, ...before) && sum > Math.max(...before);
+  const sets = S.results.flatMap(r => S.reps[r.row] || []), reps = sets.reduce((a, b) => a + b, 0), week = days().map(d => complete(S.week, d)), full = week.every(Boolean), tile = (v, word, extra) => h('div', { class: extra || null }, h('b', { class: 'n', 'data-n': v }, comma(v)), h('span', {}, word));
+  const el = h('div', { class: 'scr home split results' }, h('div', { class: 'fill scroll both', style: 'justify-content:flex-start' }, h('div', { class: 'lead' },
+    h('div', { class: 'head' }, h('div', {}, h('h1', { class: 'wear' }, `Day ${S.day} done`), h('p', {}, R.of ? `${R.hit} of ${some(R.of, 'target')} hit${R.over ? `, ${R.over} beaten` : ''}` : some(list.length, 'lift'))), badge(R.mark)),
+    h('div', { class: 'tiles' }, sum ? tile(sum, most ? `lb, a day ${S.day} record` : 'lb lifted', most ? 'wide most' : 'wide') : null, tile(reps, `reps, ${some(sets.length, 'set')}`), tile(min, 'min', 'slim')),
+    h('div', { class: 'week' }, week.map((ok, i) => h('i', { class: (ok ? 'on' : '') + (i + 1 === S.day ? ' now' : ''), 'aria-hidden': 'true' }, String(i + 1))), h('b', {}, full ? `Week ${S.week} complete` : `${week.filter(Boolean).length} of ${week.length} this week`)),
+    h('p', { class: 'mute then' }, !n ? nextUp() ? null : 'That was the last workout of the program.' : n.why === 'missed' ? `Still to do this week: week ${n.w}, day ${n.d}` : `Next: week ${n.w}, day ${n.d}${n.date ? ', ' + dayName(n.date) : ''}`)),
+  h('ul', { class: 'lifts aside' }, list.map(score), h('li', { class: 'more' }, h('button', { class: 'see', tap: addNow }, 'Add an exercise')))),
+  warning(), h('button', { class: 'big', tap: closeSession }, 'Finish'), syncLine());
+  el.sign = resultSign(list); return el;
+}
+/** The sheet has answered while the results are on screen. Only the lifts with a new number change, so nothing that is still moving starts over. False: something else changed too. */
+function settle() {
+  const el = app.firstElementChild, list = S && plan().days.length ? scores() : []; if (view !== 'done' || !el?.sign || el.sign !== resultSign(list)) return false;
+  const came = list.map(r => { const old = el.querySelector(`[data-row="${r.row}"]`), li = score(r); if (!old || old.sign === li.sign) return null; old.replaceWith(li); return li; }).filter(li => li?.play);
+  if (!calm.matches) inTurn(came, performance.now() + 100);
+  paintSync(); return true;
+}
+/** The results come in one blow at a time: the badge, the totals, the week, then every max. */
+function parade(el, wait) {
+  const b = el.querySelector('.badge'), mark = /rS/.test(b.getAttribute('class')) ? 3 : 2.2, start = performance.now() + wait;
+  b.animate([{ opacity: 0, transform: 'scale(3.4) rotate(-14deg)' }, { opacity: 1, transform: 'scale(.93)', offset: .62 }, { transform: 'scale(1.03)', offset: .8 }, { opacity: 1, transform: 'none' }], { duration: 420, delay: wait + 260, easing: 'cubic-bezier(.5,0,.6,1)', fill: 'backwards' });
+  soon(wait + 520, () => { strike(...middle(b), mark); drum(); blow(2); }); soon(wait + 620, () => ratchet(1000));
+  el.querySelectorAll('.tiles .n').forEach((e, i) => { const v = +e.dataset.n; e.textContent = '0'; soon(wait + 620 + i * 110, () => roll(e, 0, v, 900)); });
+  el.querySelectorAll('.week i').forEach((e, i) => { const today = e.matches('.now'); e.animate([{ opacity: 0, transform: 'scale(.2) rotate(-60deg)' }, { opacity: 1, transform: `scale(${today ? 1.5 : 1.12})`, filter: 'brightness(2)', offset: .6 }, { opacity: 1, transform: 'none', filter: 'none' }], { duration: today ? 620 : 380, delay: wait + 760 + i * 70 + (today ? 260 : 0), easing: 'ease-out', fill: 'backwards' }); });
+  inTurn([...el.querySelectorAll('li')].filter(li => li.play), start + 1250);
+}
+/** Each max waits for its turn, and those further down for you to scroll to them. */
+function inTurn(list, from) {
+  if (!list.length || !window.IntersectionObserver) return;
+  const see = new IntersectionObserver(all => all.forEach(x => { if (!x.isIntersecting) return; see.unobserve(x.target); const li = x.target, go = () => { li.classList.remove('hold'); if (li.isConnected) li.play(); }; setTimeout(go, Math.max(0, from + list.indexOf(li) * 420 - performance.now())); }), { threshold: .6 });
+  list.forEach(li => { li.classList.add('hold'); li.ready(); see.observe(li); });
+}
+/** The announcer reads out how it went. */
+function callResults(wait) {
+  clearTimeout(calling); if (!caller.on || !tts) return;
+  const list = scores(), R = rank(list), best = list.filter(r => r.best).map(r => aloud(r.name)), say = [`Day ${S.day} done`, R.mark && `Rank ${R.mark}`, R.of && (R.hit === R.of ? R.of === 1 ? 'Target hit' : `All ${R.of} targets hit` : `${R.hit} of ${some(R.of, 'target')} hit`), best.length && `New best on ${all(best)}`].filter(Boolean).map(t => t + '.').join(' ');
+  calling = setTimeout(() => { if (S?.phase === 'end' && view === 'done' && document.visibilityState === 'visible') speak(say); }, wait);
 }
 
 /* ---------- sheets that slide over a screen ---------- */
@@ -1114,6 +1410,7 @@ function openSheet(title, ...kids) {
   sheetEl.replaceChildren(h('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('div', { class: 'grip' }, h('button', { 'aria-label': 'Close', tap: closeSheet })), h('h2', { class: title.length > 24 ? 'long' : null }, title), ...kids));
   sheetEl.hidden = false; sheetEl.className = ''; sheetEl.style.cssText = '';
   sheetEl.onclick = e => { if (e.target === sheetEl) closeSheet(); };
+  rows([...sheetEl.querySelectorAll('.opt,.cards>li,.lifts li,.days,tbody tr')], 70, false, 22);
 }
 const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
 /** Closes a sheet by sliding it down. speed: how fast the finger left it, in pixels per millisecond. */
@@ -1173,7 +1470,7 @@ function leave() {
 /** A number you can type or step up and down. With nothing to start from, the keyboard opens right away. */
 function adjust(title, val, by, cb, most = 1000) {
   const n = h('input', { class: 'n ask', id: 'ask', inputMode: 'decimal', autocomplete: 'off', value: val ?? '', placeholder: '0', 'aria-label': title }), read = () => num(n.value);
-  const b = d => () => { n.value = Math.min(most, Math.max(0, (read() ?? 0) + d)); };
+  const b = d => () => { n.value = Math.min(most, Math.max(0, (read() ?? 0) + d)); pop(n, d > 0 ? 1.12 : .9, 220); };
   const set = () => { const v = read(); if (v == null || v < 0 || v > most) { n.focus(); return; } shut(); cb(by === 1 ? Math.round(v) : v); };
   n.addEventListener('focus', () => n.select()); n.addEventListener('keydown', e => { if (e.key === 'Enter') set(); });
   openSheet(title, h('div', { class: 'adj' }, h('button', { 'aria-label': 'Less', tap: b(-by) }, '\u2212'), n, h('button', { 'aria-label': 'More', tap: b(by) }, '+')), h('button', { class: 'big', style: 'margin-top:16px', tap: set }, 'Set'));
@@ -1186,7 +1483,7 @@ function menu() {
   opts.push(h('button', { class: 'opt', tap: go(() => swapNow()) }, `Swap ${L.name}`));
   if (L.own && S.reps[L.row].length && S.phase !== 'count') opts.push(h('button', { class: 'opt', tap: go(() => { remember(); finishLift(now()); }) }, `Save ${some(S.reps[L.row].length, 'set')} and move on`));
   opts.push(h('button', { class: 'opt', tap: go(() => { const n = S.reps[L.row].length; n ? really(`Skip ${L.name}?`, `You did ${some(n, 'set')} of it. ${n === 1 ? 'It' : 'They'} will not be saved.`, 'Skip it', skipNow, 'Keep lifting') : skipNow(); }) }, `Skip ${L.name}`), h('button', { class: 'opt', tap: go(addNow) }, 'Add an exercise'));
-  opts.push(h('button', { class: 'opt', tap: go(() => { view = 'home'; keep(); release(); draw(); }) }, 'Pause and go home'));
+  opts.push(h('button', { class: 'opt', tap: go(() => { hush(); view = 'home'; keep(); release(); draw(); }) }, 'Pause and go home'));
   opts.push(h('button', { class: 'opt', tap: go(leave) }, S.results.length ? 'End workout here' : 'Cancel workout'));
   openSheet('Workout', ...opts);
 }
@@ -1287,7 +1584,7 @@ function calendar(D) {
     const label = d.toLocaleDateString('en-US', { month: 'long', day: 'numeric' }) + (words ? ', ' + words : '');
     box.append(h('button', { class: cls, id: 'd' + k, 'aria-label': label, 'aria-current': k === now ? 'date' : null, tap: () => dayDetail(d) }, kids));
   }
-  const go = n => () => { month += n; draw(); }, back = D.first && iso(base) > D.first;
+  const go = n => () => { month += n; draw(); light(app.querySelector('.cal').parentNode); }, back = D.first && iso(base) > D.first;
   const key = (cls, mark, word) => h('span', {}, h('span', { class: 'day ' + cls, 'aria-hidden': 'true' }, h('i', {}, mark)), word);
   return h('section', { class: 'card' },
     h('div', { class: 'mon' }, h('button', { id: 'mprev', class: 'x', 'aria-label': 'Earlier month', disabled: !back, tap: go(-1) }, '\u2039'), h('h2', { 'aria-live': 'polite' }, base.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })), h('button', { id: 'mnext', class: 'x', 'aria-label': 'Later month', disabled: month >= 0 && iso(end) > last, tap: go(1) }, '\u203a')),
@@ -1354,7 +1651,7 @@ function spark(pts) {
   const W = 92, H = 34, v = s$('svg', { viewBox: `0 0 ${W} ${H}`, class: 'spark', 'aria-hidden': 'true' }); if (!pts.length) return v;
   const ys = pts.map(p => p[1]), mid = (Math.max(...ys) + Math.min(...ys)) / 2, half = Math.max((Math.max(...ys) - Math.min(...ys)) / 2, mid * .02) || 1, a = pts[0][0], b = Math.max(pts.at(-1)[0], a + 3);
   const P = pts.map(([w, y]) => [6 + (w - a) / (b - a) * (W - 12), H / 2 - (y - mid) / half * (H / 2 - 6)]), d = 'M' + P.map(p => p.map(n => n.toFixed(1)).join(' ')).join('L');
-  if (P.length > 1) { soft(v, `${d}L${P.at(-1)[0].toFixed(1)} ${H}L${P[0][0].toFixed(1)} ${H}Z`, YOU, 0, H); v.append(s$('path', { d, fill: 'none', stroke: YOU, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' })); }
+  if (P.length > 1) { soft(v, `${d}L${P.at(-1)[0].toFixed(1)} ${H}L${P[0][0].toFixed(1)} ${H}Z`, YOU, 0, H); v.append(s$('path', { d, class: 'trace', pathLength: 1, fill: 'none', stroke: YOU, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' })); }
   v.append(s$('circle', { cx: P.at(-1)[0], cy: P.at(-1)[1], r: 4, fill: YOU, stroke: '#15110f', 'stroke-width': 2 })); return v;
 }
 /** Every main lift on one card. Tap one to see its chart. */
@@ -1362,7 +1659,7 @@ function board(all) {
   if (!all.length) return null;
   const tm = all.some(l => l.x.tm);
   return h('section', { class: 'card' }, h('h2', {}, 'Your lifts'), h('p', { class: 'mute' }, tm ? 'Training max and how it has changed since the start.' : 'Weight and how it has changed since the start.'),
-    all.map(l => h('button', { class: 'lane', 'aria-label': `${l.x.name}: ${l.say}. Show its chart`, tap: () => { chosen = l.x.row; LS.set('chart', chosen); draw(); document.getElementById('strength')?.scrollIntoView({ block: 'start', behavior: calm.matches ? 'auto' : 'smooth' }); } },
+    all.map(l => h('button', { class: 'lane', 'aria-label': `${l.x.name}: ${l.say}. Show its chart`, tap: () => { chosen = l.x.row; LS.set('chart', chosen); draw(); light(document.getElementById('strength')); document.getElementById('strength')?.scrollIntoView({ block: 'start', behavior: calm.matches ? 'auto' : 'smooth' }); } },
       h('span', {}, l.x.name, h('small', { class: l.state }, h('i', { 'aria-hidden': 'true' }, MARKS[l.state]), l.say)), spark(l.line), h('span', {}, l.now == null ? '\u2013' : comma(l.now), h('small', {}, l.line.length > 1 ? (Math.round(l.gain) ? signed(l.gain) + '%' : 'No change') : l.body ? 'reps' : each(l.x.name))))));
 }
 /** Cardio minutes for each of the last twelve calendar weeks. */
@@ -1395,20 +1692,19 @@ function story(row) {
 }
 /** Each point as the average of itself and the two before it. One good or bad day hardly moves it. */
 const smooth = pts => pts.map((p, i) => { const last = pts.slice(Math.max(0, i - 2), i + 1); return [p[0], last.reduce((a, b) => a + b[1], 0) / last.length]; });
-/** Pounds moved in a week: weight times every rep, counting both dumbbells. */
+/** Pounds moved in a week, or on one day of it: weight times every rep, counting both dumbbells. */
+function pounds(w, day, rows = logNow()) {
+  const by = new Map(rows.map(r => [r[0], r[6].split(',').map(Number)])); let sum = 0;
+  for (const d of day ? [day] : days()) dayLifts(d).forEach(x => {
+    const L = lift(x.row, w), g = L.got, s = by.get(logId(tab(), w, x.row)); if (!L.done || !L.weight) return;
+    const n = g.sets ?? g.good ?? L.lo, reps = s?.length && (x.kind !== 'last' || s.length > 1) ? s : x.kind === 'last' ? [...Array(Math.max(0, L.lo - 1)).fill(L.norm ?? 0), g.last] : x.kind === 'total' ? [g.total] : x.kind === 'each' ? g.each : Array(n).fill(L.norm ?? 0);
+    sum += reps.reduce((a, r, i) => a + (r || 0) * (nth(L.weight, i) || 0), 0) * (each(L.name) === 'lb each' ? 2 : 1);
+  });
+  rows.forEach(r => { if (r[2] === w && (!day || r[3] === day) && r[0].startsWith(tab() + ' ') && (r[7] || isExtra(r[0])) && num(r[5])) sum += num(r[5]) * repsOf(r).reduce((a, b) => a + b, 0) * (each(r[4]) === 'lb each' ? 2 : 1); });
+  return sum;
+}
 function volumes() {
-  const by = new Map(logNow().map(r => [r[0], r[6].split(',').map(Number)])), out = [];
-  for (let w = 1; w <= plan().weeks; w++) {
-    let sum = 0;
-    for (const d of days()) dayLifts(d).forEach(x => {
-      const L = lift(x.row, w), g = L.got, s = by.get(logId(tab(), w, x.row)); if (!L.done || !L.weight) return;
-      const n = g.sets ?? g.good ?? L.lo, reps = s?.length && (x.kind !== 'last' || s.length > 1) ? s : x.kind === 'last' ? [...Array(Math.max(0, L.lo - 1)).fill(L.norm ?? 0), g.last] : x.kind === 'total' ? [g.total] : x.kind === 'each' ? g.each : Array(n).fill(L.norm ?? 0);
-      sum += reps.reduce((a, r, i) => a + (r || 0) * (nth(L.weight, i) || 0), 0) * (each(L.name) === 'lb each' ? 2 : 1);
-    });
-    logNow().forEach(r => { if (r[2] === w && r[0].startsWith(tab() + ' ') && (r[7] || isExtra(r[0])) && num(r[5])) sum += num(r[5]) * repsOf(r).reduce((a, b) => a + b, 0) * (each(r[4]) === 'lb each' ? 2 : 1); });
-    if (sum) out.push([w, sum]);
-  }
-  return out;
+  const rows = logNow(); return Array.from({ length: plan().weeks }, (_, i) => [i + 1, pounds(i + 1, 0, rows)]).filter(p => p[1]);
 }
 const nice = x => { const p = 10 ** Math.floor(Math.log10(x)); return [1, 2, 5, 10].find(k => k * p >= x - 1e-9) * p; };
 /**
@@ -1433,13 +1729,13 @@ function drawPlot(o, W) {
       const w = Math.min(24, band * .62), z = Y(0);
       m.pts.forEach(([wk, val]) => {
         const x = X(wk) - w / 2, y = Y(val), r = Math.min(4, w / 2, Math.abs(y - z)), s = val < 0 ? -1 : 1;
-        bars.set(wk, val === 0 ? add('circle', { cx: X(wk), cy: z, r: 4, fill: m.color, stroke: '#15110f', 'stroke-width': 2 }) : add('path', { d: `M${x} ${z}V${y + r * s}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r * s}V${z}Z`, fill: m.color }));
+        bars.set(wk, val === 0 ? add('circle', { cx: X(wk), cy: z, r: 4, fill: m.color, stroke: '#15110f', 'stroke-width': 2 }) : add('path', { d: `M${x} ${z}V${y + r * s}Q${x} ${y} ${x + r} ${y}H${x + w - r}Q${x + w} ${y} ${x + w} ${y + r * s}V${z}Z`, fill: m.color, class: 'rise', style: `transform-origin:0 ${z}px;--i:${bars.size}` }));
       });
     } else {
       const d = 'M' + m.pts.map(([wk, val]) => `${X(wk).toFixed(1)} ${Y(val).toFixed(1)}`).join('L');
       if (m.area && m.pts.length > 1) soft(v, `${d}L${X(m.pts.at(-1)[0]).toFixed(1)} ${H - B}L${X(m.pts[0][0]).toFixed(1)} ${H - B}Z`, m.color, T, H - B);
-      if (!m.only) add('path', { d, fill: 'none', stroke: m.color, 'stroke-width': 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
-      (m.dots || m.only ? m.pts : m.pts.slice(-1)).forEach(([wk, val]) => add('circle', { cx: X(wk), cy: Y(val), r: m.only ? 4 : 5, fill: m.only ? '#15110f' : m.color, stroke: m.only ? m.color : '#15110f', 'stroke-width': m.only ? 1.75 : 2 }));
+      if (!m.only) add('path', { d, class: 'trace', pathLength: 1, fill: 'none', stroke: m.color, 'stroke-width': 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+      (m.dots || m.only ? m.pts : m.pts.slice(-1)).forEach(([wk, val]) => add('circle', { class: 'dotted', cx: X(wk), cy: Y(val), r: m.only ? 4 : 5, fill: m.only ? '#15110f' : m.color, stroke: m.only ? m.color : '#15110f', 'stroke-width': m.only ? 1.75 : 2 }));
     }
   }
   const read = h('div', { class: 'read', 'aria-live': 'polite' }), rest = o.rest ?? known.at(-1); let sel = 0;
@@ -1459,7 +1755,7 @@ function drawPlot(o, W) {
 let fades = 0;
 function soft(v, d, color, y1, y2) {
   const id = 'fade' + ++fades, g = s$('linearGradient', { id, x1: 0, x2: 0, y1, y2, gradientUnits: 'userSpaceOnUse' });
-  g.append(s$('stop', { offset: 0, 'stop-color': color, 'stop-opacity': .38 }), s$('stop', { offset: 1, 'stop-color': color, 'stop-opacity': 0 })); v.append(g, s$('path', { d, fill: `url(#${id})` }));
+  g.append(s$('stop', { offset: 0, 'stop-color': color, 'stop-opacity': .38 }), s$('stop', { offset: 1, 'stop-color': color, 'stop-opacity': 0 })); v.append(g, s$('path', { d, class: 'haze', fill: `url(#${id})` }));
 }
 /** Draws a chart at the width it really has, and again when that changes, such as when the phone folds or turns. */
 function plot(o) {
@@ -1479,7 +1775,7 @@ function strength() {
   const { mode, weeks, last, body } = story(x.row), pts = weeks.filter(w => w.value != null), at = w => weeks[w - 1], top = pts.at(-1), first = pts[0];
   const unit = body ? 'reps' : each(x.name), what = mode !== 'load' ? `${unit} training max` : body ? 'reps in each set' : unit;
   const now = b => { const t = story(b.row), e = t.weeks.filter(w => w.value != null).at(-1); return e ? (t.body ? some(e.value, 'rep') : lb(b.name, e.value)) : 'Not logged'; };
-  const choose = h('button', { class: 'choose', id: 'lift', 'aria-haspopup': 'dialog', tap: () => openSheet('Pick a lift', ...big.map(b => h('button', { class: 'opt', tap: () => { shut(); chosen = b.row; LS.set('chart', chosen); draw(); } }, h('span', {}, b.name), h('span', {}, now(b))))) }, h('h2', {}, x.name), h('span', {}, 'Change lift'));
+  const choose = h('button', { class: 'choose', id: 'lift', 'aria-haspopup': 'dialog', tap: () => openSheet('Pick a lift', ...big.map(b => h('button', { class: 'opt', tap: () => { shut(); chosen = b.row; LS.set('chart', chosen); draw(); light(document.getElementById('strength')); } }, h('span', {}, b.name), h('span', {}, now(b))))) }, h('h2', {}, x.name), h('span', {}, 'Change lift'));
   if (!top) return h('section', { class: 'card' }, choose, h('p', { class: 'mute' }, at(1).max != null ? `Your training max is ${lb(x.name, at(1).max)}. The charts start with your first logged week.` : 'The charts start with your first logged week.'));
   const maxes = weeks.slice(0, last + 1).filter(w => w.max != null).map(w => [w.w, w.max]), overs = weeks.filter(w => w.over != null).map(w => [w.w, w.over]), shown = mode === 'load' ? pts.map(w => [w.w, w.value]) : maxes, head = shown.at(-1)[1], gain = Math.round(head) - Math.round(shown[0][1]), best = mode === 'est' ? pts.reduce((a, b) => b.value > a.value ? b : a) : null, calm3 = mode === 'est' ? smooth(pts.map(w => [w.w, w.value])) : [], avg = new Map(calm3), val = v => v != null ? comma(v) : '\u2013';
   const [title, one] = OVER[x.kind] || [];
@@ -1716,7 +2012,7 @@ function connect() {
   return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : syncs, first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, behind, using, demo ? null : reminders(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, behind, using, demo ? null : reminders(), announcer(), soundSwitch(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
     save1 = h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }
@@ -1742,6 +2038,7 @@ const renewed = LS.get('renewed', '');
 if (renewed) { localStorage.removeItem('lift.renewed'); if (conn) { view = 'settings'; if (renewed !== RELEASED) tellNews('new'); else news = 'The new version is not ready yet. Try again in a few minutes.'; } }
 if (location.search) { opened(location.href); history.replaceState(null, '', location.pathname); }
 navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) { draw(); sync(); } });
+tts?.getVoices(); // iPhones and Chrome load the list only once asked
 plainIcon(); draw(); loadMoves(); sync();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.().catch(() => {});

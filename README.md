@@ -72,7 +72,27 @@ A new reminder also stands on top of the home screen, so you can read it after y
 
 ## During a workout
 
-A sign at the top shows that a set is running, and for how long. On a set to failure the screen gets a pulse that speeds up while you hold on. The last three seconds of a rest tick softly before the chime. An iPhone on silent plays neither.
+A sign at the top shows that a set is running, and for how long. On a set to failure the screen gets a pulse that speeds up while you hold on. The last three seconds of a rest tick softly before the chime. An iPhone on silent plays neither. **Start next set** ends a rest early, and **+30 s** makes it longer.
+
+### The announcer
+
+Turn on **Settings > Announcer > Call out my next set**, and a deep voice says the weight and reps when a rest starts, so you can load the bar, and again when it ends. It says when a set is the last one, when to go to failure, and which number of reps to beat. After the workout it reads out your rank and new bests. Under **Voice** you can hear and pick another one. The voices are the ones already on your phone, so it works with no signal. The choice is kept on the phone, not in your sheet, because every phone has its own voices.
+
+### Sounds
+
+A finished set, the last three seconds of a rest and the end of a rest always have a sound. The animations have their own: the slam of the gates, plates clanking onto the bar, impacts, and the totals running up. You hear the plates when it is time to load the bar, and otherwise only when the weight changes. Turn those off under **Settings > Sound effects**. The app makes every sound itself, so there is nothing to download. An iPhone on silent plays none of them.
+
+### After the workout
+
+The results come up as soon as the last set is in: a rank, the pounds, reps and minutes, and every exercise with what it earned you.
+
+- **Max.** A bar shows each training max on its way to the next round number, and how far this workout moved it, up or down. Your sheet works out the new max, so with no signal the app says it is on its way and shows it once the sheet has answered.
+- **New best.** Your highest estimated 1-rep max for that lift so far, or your heaviest weight in a program without maxes. The first week has nothing to beat yet.
+- **Rank.** S: you hit every target and beat at least half of them. A: you hit every target. B: at least half. C: fewer than half. Lifts you left open count as missed, lifts you skipped do not count. Where a target cannot be beaten, such as "all sets done", hitting it counts as beating it. A workout without targets gets a check mark.
+
+### Motion
+
+Screens, sets, charts and menus are animated: things land hard, glow and cool down, like iron that is struck. A tap opens the steel gates between exercises at once. If you would rather have a still screen, turn on **Reduce Motion** in the iPhone's settings, under Accessibility > Motion, and the app stops all of it.
 
 Each working set is saved to your sheet as soon as you tap **Done**, and two quick notes confirm it. Warm-ups are not saved. They come from the app, not from your sheet or the SBS program: before squat, bench, deadlift and overhead press it suggests the empty bar for 10, then about 50% of the day's weight for 5, 70% for 3 and 85% for 1. **Skip warm-up** goes straight to your first set. A lift you have not finished stands in the Sets tab with **In progress** next to it. Your program tab gets the result after the last set, because the template only has room for that one.
 
