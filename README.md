@@ -133,7 +133,11 @@ What to expect:
 
 Tap a lift's name, or **How to** during a set, to see it move. A lift whose name the app does not recognize has no picture. The pictures for your plan are kept on the phone.
 
+For 24 exercises there are also short clips of real people, up to three each, that play by themselves beside the drawing and take turns. Tap a clip for the next one. They have no sound, so your music plays on. The clips for your plan, about 200 KB each, are fetched once and then work without a signal. An iPhone in Low Power Mode does not start videos by itself, and with **Reduce Motion** on the app leaves them out: you see the drawing alone.
+
 The drawings come from [Workout Guide](https://github.com/bryllim/workout-guide) by Bryl Lim, based on [Everkinetic](https://github.com/everkinetic/data), and are licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See `moves/CREDITS.md` for what was changed.
+
+The clips come from videos by Goulart in the open exercise library [wger](https://wger.de), also licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). `clips/CREDITS.md` lists every original. To add a clip, save it in `clips` under the name of the drawing and a number, such as `leg-extension-1.mp4`, and set how many there are under `CLIPS` in `app.js`. Save it as H.264, level 3.1 or lower, without sound: an iPhone refuses to play a file marked with a higher level, even when a computer plays it.
 
 ## The announcer's voice
 
@@ -173,4 +177,4 @@ Never share your key. To replace it, run `resetKey`, then `setup`.
 
 ## Changing the app
 
-After changing files, set `VERSION` at the top of `sw.js` and `RELEASED` at the top of `app.js` to the current date and time, so phones pick them up. Both must be the same. If you change a file in `moves` or `voice`, raise its number under `KEPT` there too.
+After changing files, set `VERSION` at the top of `sw.js` and `RELEASED` at the top of `app.js` to the current date and time, so phones pick them up. Both must be the same. If you change a file in `moves`, `clips` or `voice`, raise its number under `KEPT` there too.

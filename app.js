@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-29 18:16';
+const RELEASED = '2026-12-30 15:08';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -893,15 +893,72 @@ const MOVES = [
 ];
 const plainName = n => n.toLowerCase().replace(/[-_/,.]+/g, ' ').replace(/([^s])s\b/g, '$1').replace(/\bdb\b/g, 'dumbbell').replace(/\bbb\b/g, 'barbell').replace(/\bkb\b/g, 'kettlebell').replace(/\brdl\b/g, 'romanian deadlift').replace(/\bohp\b/g, 'overhead press').trim();
 const known = new Map(), moveOf = name => { if (!known.has(name)) known.set(name, MOVES.find(m => m[0].test(plainName(name)))?.[1] ?? null); return known.get(name); };
-/** The moving picture for a lift, or null when there is none. */
-const figure = (name, where) => { const m = moveOf(name); return m && h('div', { class: 'move ' + where, role: 'img', 'aria-label': `${m.replace(/-/g, ' ')}, drawn in three poses`, style: `background-image:url(moves/${m}.webp)` }); };
+/** The moving picture for a lift, or null when there is none. Where there is room, a clip of the same lift plays beside it. */
+const figure = (name, where) => {
+  const m = moveOf(name), pic = m && h('div', { class: 'move ' + where, role: 'img', 'aria-label': `${m.replace(/-/g, ' ')}, drawn in three poses`, style: `background-image:url(moves/${m}.webp)` });
+  const film = pic && FILMED.has(where) && footage(name, where); return film ? h('div', { class: `reel ${where}${rolling && !reels.get(where).bad ? ' on' : ''}` }, pic, film) : pic;
+};
 function showMove(name) {
   const m = moveOf(name); if (!m) return;
-  openSheet(name, figure(name, 'large'), h('p', { class: 'mute by' }, `Pictured: ${m.replace(/-/g, ' ')}. Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.`), h('button', { class: 'big', tap: closeSheet }, 'Got it'));
+  openSheet(name, figure(name, 'large'), h('p', { class: 'mute by' }, `Pictured: ${m.replace(/-/g, ' ')}. ${madeBy(name)}`), h('button', { class: 'big', tap: closeSheet }, 'Got it'));
 }
 /** Loads the pictures for every lift in your plan, so they are there without signal. */
 const loaded = new Set();
-function loadMoves() { if (days().length) plan().days.forEach(d => d.lifts.forEach(x => { const m = moveOf(x.name); if (m && !loaded.has(m)) { loaded.add(m); new Image().src = `moves/${m}.webp`; } })); }
+function loadMoves() { if (days().length) { plan().days.forEach(d => d.lifts.forEach(x => { const m = moveOf(x.name); if (m && !loaded.has(m)) { loaded.add(m); new Image().src = `moves/${m}.webp`; } })); clearTimeout(fetching); fetching = setTimeout(loadClips, 5000); } }
+
+/* ---------- the same lifts, filmed ---------- */
+/* Short silent loops of real people, beside the drawings. Video: Goulart, from wger.de, CC BY-SA 4.0 (see clips/CREDITS.md).
+   The number says how many there are: squat-1.mp4, squat-2.mp4 and so on. A lift that is not here has its drawing only. */
+const CLIPS = { 'barbell-row': 2, 'bench-press': 3, deadlift: 1, 'dumbbell-bench-press': 3, 'dumbbell-romanian-deadlift': 2, 'face-pull': 2, 'hack-squat': 1, 'hammer-curl': 1, 'incline-bench-press': 1, 'lat-pulldown': 2, 'lateral-raise': 2, 'leg-press': 3, 'lying-leg-curl': 2, 'one-arm-dumbbell-row': 1, 'overhead-press': 2, 'reverse-pec-deck': 2, 'romanian-deadlift': 1, 'rope-tricep-pushdown': 2, 'seated-calf-raise': 1, 'seated-dumbbell-press': 3, 'seated-leg-curl': 1, squat: 3, 'standing-calf-raise': 2, 'tricep-pushdown': 2 };
+/** The clips for a lift. A dumbbell overhead press is filmed seated, which will do unless its name says standing. */
+const clipsOf = name => { let m = moveOf(name); if (m === 'standing-dumbbell-press' && !/stand/i.test(name)) m = 'seated-dumbbell-press'; return Array.from({ length: CLIPS[m] || 0 }, (_, i) => `${m}-${i + 1}`); };
+const madeBy = name => `Drawing: Workout Guide by Bryl Lim, based on Everkinetic. ${clipsOf(name).length ? 'Video: Goulart, wger.de. Both' : 'License:'} CC BY-SA 4.0.`;
+const FILMED = new Set(['mid', 'large', 'some', 'top3']); // big enough to see what the lifter does
+const films = new Map(), reels = new Map(); let rolling = false, fetching;
+/** The address of one clip on this phone. Safari asks for a video in pieces, which files kept for use without signal cannot answer, so it is read whole. */
+function film(n) {
+  if (!films.has(n)) films.set(n, fetch(`clips/${n}.mp4`).then(r => r.ok ? r.blob() : Promise.reject(r.status)).then(b => URL.createObjectURL(b)).catch(() => { films.delete(n); return null; }));
+  return films.get(n);
+}
+/** Keeps the clips for your plan on the phone, one after the other, once the app is up. */
+async function loadClips() {
+  if (!navigator.serviceWorker?.controller || calm.matches || !days().length) return;
+  for (const n of new Set(plan().days.flatMap(d => d.lifts.flatMap(x => clipsOf(x.name))))) try { if (!await caches.match(`clips/${n}.mp4`)) await (await fetch(`clips/${n}.mp4`)).blob(); } catch { return; }
+}
+/**
+ * The clips of one lift, taking turns; a tap goes to the next one. Until one really plays, only the drawing shows: an iPhone in Low Power Mode does not start videos.
+ * There is one per place, kept when the screen is drawn again, so it plays on instead of starting over.
+ */
+function footage(name, where) {
+  const list = calm.matches ? [] : clipsOf(name); if (!list.length) return null;
+  requestAnimationFrame(rollAll);
+  const was = reels.get(where); if (was?.name === name) return was.box;
+  was?.end();
+  let at = 0, v = null, turns = 0, last = 0, busy = false, over = false;
+  const many = list.length > 1, count = h('span', { class: 'of' }), step = () => show((at + 1) % list.length);
+  const reel = { name, bad: false }, off = () => { reel.bad = true; box.parentElement?.classList.remove('on'); }; // off: the drawing alone again
+  const box = h(many ? 'button' : 'div', many ? { class: 'clip', tap: step } : { class: 'clip', role: 'img' }, many && count);
+  const label = () => { count.textContent = `${at + 1} / ${list.length}`; box.setAttribute('aria-label', many ? `Video ${at + 1} of ${list.length}. Tap for the next one` : 'Video of the lift'); };
+  const drop = x => { x.pause(); x.removeAttribute('src'); x.load(); x.remove(); };
+  async function show(i) {
+    if (busy || over) return; busy = true;
+    const src = await film(list[i]); if (over || !box.isConnected) { busy = false; return; }
+    const x = src && h('video', { muted: true, loop: true, playsinline: '', disablepictureinpicture: '', disableremoteplayback: '', 'x-webkit-airplay': 'deny', 'aria-hidden': 'true', tabindex: '-1', src });
+    if (x) try {
+      x.setAttribute('muted', ''); box.append(x); await x.play(); if (over) throw 0;
+      const old = v; v = x; at = i; turns = last = 0; label(); rolling = true; reel.bad = false; box.parentElement?.classList.add('on');
+      x.addEventListener('timeupdate', () => { if (x !== v) return; if (x.currentTime < last) turns++; last = x.currentTime; if (many && turns * x.duration > 8) step(); }); // about 8 seconds each
+      if (old) setTimeout(drop, 300, old);
+    } catch { drop(x); }
+    if (!v) off();
+    busy = false;
+  }
+  const roll = () => { if (!box.isConnected || !box.parentElement.offsetParent) v?.pause(); else if (!v) show(at); else if (v.paused) v.play().catch(e => { if (e.name === 'NotAllowedError' && document.visibilityState === 'visible') { drop(v); v = null; off(); } }); };
+  label(); reels.set(where, Object.assign(reel, { box, roll, end() { over = true; if (v) drop(v); } }));
+  return box;
+}
+/** Starts the clips you can see and stops the others. */
+const rollAll = () => reels.forEach(r => r.roll());
 
 /* ---------- skipping, swapping and adding exercises ---------- */
 /* These never touch the plan. They are lines of their own in the Sets tab: a skipped lift says Skipped, another exercise says
@@ -1007,7 +1064,7 @@ function liftSheet(x, w, d) {
     if (!P.off[x.key]) opt('Skip it this time', change(() => { delete P.own[x.key]; P.off[x.key] = was; }));
   }
   if (!opts.length) return showMove(x.name);
-  openSheet(x.name, figure(x.name, 'some'), ...opts, moveOf(x.name) ? h('p', { class: 'mute by' }, 'Drawing: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.') : null, h('button', { class: 'big', tap: closeSheet }, 'Got it'));
+  openSheet(x.name, figure(x.name, 'some'), ...opts, moveOf(x.name) ? h('p', { class: 'mute by' }, madeBy(x.name)) : null, h('button', { class: 'big', tap: closeSheet }, 'Got it'));
 }
 function addTo(w, d) { another('', null, o => { const P = prepFor(w, d), key = newKey(w, d, P.own); P.own[key] = o; setPrep(P); flash = key; draw(); }); }
 /** The same choices during a workout. */
@@ -1448,7 +1505,7 @@ function openSheet(title, ...kids) {
   sheetEl.onclick = e => { if (e.target === sheetEl) closeSheet(); };
   rows([...sheetEl.querySelectorAll('.opt,.cards>li,.lifts li,.memo-lifts>li,.memo-older>li,.days,tbody tr')], 70, false, 22);
 }
-const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); };
+const shut = () => { sheetEl.hidden = true; sheetEl.replaceChildren(); rollAll(); };
 /** Closes a sheet by sliding it down. speed: how fast the finger left it, in pixels per millisecond. */
 function slideOff(speed = 0) {
   const el = sheetEl.firstChild; if (!el || sheetEl.className === 'gone') return;
@@ -2104,6 +2161,8 @@ function connect() {
 /* ---------- boot ---------- */
 document.addEventListener('visibilitychange', awake);
 for (const e of ['pageshow', 'focus', 'online']) addEventListener(e, awake);
+for (const e of ['pageshow', 'focus', 'resize']) addEventListener(e, rollAll);
+document.addEventListener('visibilitychange', rollAll);
 addEventListener('offline', () => { if (conn && !conn.demo) { problem ||= 'offline'; tried = Date.now(); paintSync(); } });
 addEventListener('pointerdown', () => { if (S && audio?.state !== 'running') unlockAudio(); }); // after the app was closed, sound needs a touch before it works again
 setInterval(beat, 5000);
