@@ -76,11 +76,13 @@ A sign at the top shows that a set is running, and for how long. On a set to fai
 
 ### The announcer
 
-Turn on **Settings > Announcer > Call out my next set**, and a deep voice says the weight and reps when a rest starts, so you can load the bar, and again when it ends. It says when a set is the last one, when to go to failure, and which number of reps to beat. After the workout it reads out your rank and new bests. Under **Voice** you can hear and pick another one. The voices are the ones already on your phone, so it works with no signal. The choice is kept on the phone, not in your sheet, because every phone has its own voices.
+Turn on **Settings > Announcer > Call out my next set**, and a deep voice says the weight and reps when a rest starts, so you can load the bar, and again when it ends. It says when a set is the last one, when to go to failure, and which number of reps to beat. After the workout it reads out your rank and new bests. Tap **Hear it** for a sample. Whether it is on is kept on the phone, not in your sheet.
+
+Your music keeps playing while it talks. The phrases are recordings that come with the app, because an iPhone stops the music for its own voice and does not start it again. They are fetched once when you turn the announcer on (about 5 MB) and work with no signal after that. The announcer knows about 250 exercises by name. For one it does not know, such as some you add yourself, it says "Next lift" and then the set, weight and reps.
 
 ### Sounds
 
-A finished set, the last three seconds of a rest and the end of a rest always have a sound. The animations have their own: the slam of the gates, plates clanking onto the bar, impacts, and the totals running up. You hear the plates when it is time to load the bar, and otherwise only when the weight changes. Turn those off under **Settings > Sound effects**. The app makes every sound itself, so there is nothing to download. An iPhone on silent plays none of them.
+A finished set, the last three seconds of a rest and the end of a rest always have a sound. The animations have their own: the slam of the gates, plates clanking onto the bar, impacts, and the totals running up. You hear the plates when it is time to load the bar, and otherwise only when the weight changes. Turn those off under **Settings > Sound effects**. The app makes these sounds itself. An iPhone on silent plays none of them, and none of them stop your music.
 
 ### After the workout
 
@@ -133,6 +135,10 @@ Tap a lift's name, or **How to** during a set, to see it move. A lift whose name
 
 The drawings come from [Workout Guide](https://github.com/bryllim/workout-guide) by Bryl Lim, based on [Everkinetic](https://github.com/everkinetic/data), and are licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). See `moves/CREDITS.md` for what was changed.
 
+## The announcer's voice
+
+A synthetic voice made with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad, licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). See `voice/CREDITS.md`.
+
 ## iPhone and iPhone Duo
 
 Folded, the app shows one column. Open flat or turned sideways it shows two, with nothing important across the crease: the current set on the left, the exercise and the day's lifts on the right. Open and upright, the rest timer sits above the crease and its buttons below.
@@ -167,4 +173,4 @@ Never share your key. To replace it, run `resetKey`, then `setup`.
 
 ## Changing the app
 
-After changing files, set `VERSION` at the top of `sw.js` and `RELEASED` at the top of `app.js` to the current date and time, so phones pick them up. Both must be the same. If you change a picture in `moves`, raise `MOVES` there too.
+After changing files, set `VERSION` at the top of `sw.js` and `RELEASED` at the top of `app.js` to the current date and time, so phones pick them up. Both must be the same. If you change a file in `moves` or `voice`, raise its number under `KEPT` there too.

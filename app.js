@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-29 08:58';
+const RELEASED = '2026-12-29 18:16';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -30,7 +30,7 @@ let checked = LS.get('checked', 0);   // when this phone last heard from the she
 let alerts = LS.get('push', null);    // while this phone wants reminders: { told }, the last messages the sheet got
 let inbox = LS.get('inbox', []), readTo = LS.get('readto', 0); // the reminders you did not clear yet, as [id, moment, title, message], and the newest one you looked at
 let remindAt = LS.get('remind', { am: '07:00', pm: '20:30', off: 'on' }), pushKey = LS.get('pushkey', '');
-let caller = LS.get('caller', { on: false, voice: '' }); // the announcer. Kept on this phone, because every phone has its own voices
+let caller = LS.get('caller', { on: false }); // the announcer. Kept on this phone
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
 let refused = [];                     // entries the sheet would not take: [{ op, message }]
 let view = 'home', syncing = false, problem = '', past = LS.get('undo', []), wake = null, audio = null, ticker = 0, rang = false;
@@ -597,7 +597,7 @@ function unlockAudio() {
     if (navigator.audioSession) navigator.audioSession.type = 'ambient'; // mixes with music instead of stopping it
     audio ??= new (window.AudioContext || window.webkitAudioContext)(); if (audio.state !== 'running') audio.resume();
   } catch { /* silent */ }
-  if (caller.on && !primed) speak(' ', 0);
+  if (caller.on) loadVoice();
 }
 /** A soft tick for each of the last three seconds of a rest, much quieter than the chime that follows. */
 function beep() {
@@ -659,26 +659,59 @@ const soundSwitch = () => [h('h2', { style: 'font-size:28px;margin-bottom:8px' }
   h('button', { class: 'opt', role: 'switch', id: 'effects', 'aria-checked': String(effects), tap: () => { effects = !effects; LS.set('effects', effects); draw(); if (effects) { unlockAudio(); setTimeout(slam, 120); } } }, h('span', {}, 'Gates, plates and impacts', h('small', {}, 'The timer and the sound of a finished set always stay on')), h('span', {}, effects ? 'On' : 'Off')), h('div', { style: 'height:18px' })];
 
 /* ---------- the announcer ---------- */
-/* Says the next set out loud with a voice that is already on the phone, so it needs no signal. Low and slow, after a deep drum hit.
-   An iPhone only lets an app speak after it spoke once during a tap, so the taps that unlock the sounds also say a word nobody hears. */
-const tts = window.speechSynthesis, DEEP = ['Daniel', 'Rocko', 'Reed', 'Ralph', 'Arthur', 'Aaron', 'Rishi', 'Eddy', 'Fred', 'Google UK English Male', 'Microsoft David', 'Microsoft Guy'];
-let primed = false, calling = 0, saying = null; // saying: the browser may drop a sentence that nothing holds on to
-/** The deep English voices on this phone, best first. Without any of them, the first few English ones. */
-function voices() {
-  const en = (tts?.getVoices() || []).filter(v => /^en\b/i.test(v.lang)), deep = DEEP.map(n => en.find(v => v.name.startsWith(n))).filter(Boolean);
-  return deep.length ? deep : en.slice(0, 6);
+/* Says the next set out loud. Every phrase is a recording that comes with the app (see voice/CREDITS.md), played like the other sounds, so your music goes on.
+   Never use the phone's own voice (speechSynthesis) here: an iPhone stops the music for it, does not start it again, and gives a web app no say in that. */
+let pack = null, loading = null, calling = 0, saying = null, hall = null;
+/** Fetches the recordings once. After that they are kept on the phone, so it works with no signal. */
+function loadVoice() {
+  return loading ??= fetch('voice/announcer.bin').then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(b => {
+    const n = new DataView(b).getUint32(0); pack = { b, from: 4 + n, at: JSON.parse(new TextDecoder().decode(new Uint8Array(b, 4, n))) };
+  }).catch(() => { loading = null; });
 }
-const voiceNow = () => { const all = voices(); return all.find(v => v.voiceURI === caller.voice) || all[0]; };
-const voiceName = v => v ? v.name.replace(/ \(.*| - .*|^(Google|Microsoft) /g, '') : 'Phone voice';
-function speak(text, loud = 1) {
-  if (!tts) return;
+const plainly = t => t.toLowerCase().replace(/&/g, ' and ').replace(/'/g, '').replace(/[^a-z0-9. ]+/g, ' ').replace(/\.(?!\d)/g, ' ').trim().replace(/ +/g, ' ');
+const single = t => plainly(t).split(' ').map(w => w === 'ups' ? 'up' : w.length < 4 ? w : /(ch|sh|ss)es$/.test(w) ? w.slice(0, -2) : w.replace(/([^s])s$/, '$1')).join(' ');
+/** The recording of an exercise's name, also when yours is written a little differently. */
+const nameClip = name => [name, name.replace(/\(.*?\)/g, '')].flatMap(n => [plainly(aloud(n)), single(aloud(n))]).find(k => k && k in pack.at);
+/** 1242.5 = 1 thousand, 2 hundred, 42, point, 5 */
+function digits(n) {
+  const [w, f] = String(n).split('.'), i = +w, out = []; if (!(i < 1e4)) return null;
+  if (i >= 1000) out.push(`${Math.floor(i / 1000)} thousand`); if (i % 1000 >= 100) out.push(`${Math.floor(i % 1000 / 100)} hundred`); if (i % 100 || !out.length) out.push(String(i % 100));
+  return f ? [...out, 'point', ...f] : out;
+}
+/** The recordings that make up a line. Null if a word is missing: the announcer leaves that line out rather than say something else. */
+function clipsFor(line) {
+  const all = plainly(line), name = all in pack.at ? all : nameClip(line); if (name) return [name];
+  const out = all.split(/(\d+(?:\.\d+)?)/).map(t => t.trim()).filter(Boolean).flatMap(t => /^\d/.test(t) ? digits(+t) : t in pack.at ? t : null); return out.length && !out.includes(null) ? out : null;
+}
+/** One recording, without the silence that every browser puts around an MP3. */
+async function clip(key) {
+  const [at, n] = pack.at[key], buf = await audio.decodeAudioData(pack.b.slice(pack.from + at, pack.from + at + n)), d = buf.getChannelData(0); let a = 0, z = d.length - 1;
+  while (a < z && Math.abs(d[a]) < .008) a++; while (z > a && Math.abs(d[z]) < .004) z--;
+  return { buf, from: Math.max(0, a / buf.sampleRate - .004), len: (z - a) / buf.sampleRate + .012 };
+}
+/** The hall the voice stands in: noise that dies away, darker than the voice. */
+function room() {
+  if (hall?.context === audio) return hall;
+  const n = Math.round(audio.sampleRate * 1.3), ir = audio.createBuffer(2, n, audio.sampleRate), c = audio.createConvolver(), low = audio.createBiquadFilter(), wet = audio.createGain(), all = audio.createGain();
+  for (let k = 0; k < 2; k++) { const d = ir.getChannelData(k); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n) ** 4; }
+  c.buffer = ir; low.type = 'lowpass'; low.frequency.value = 2600; wet.gain.value = .3; all.connect(mixer()); all.connect(c).connect(low).connect(wet).connect(mixer()); return hall = all;
+}
+/** Says the lines one after the other. A line that is itself a list is said in one breath. */
+async function speak(lines) {
+  hush(); const me = saying = { end: Infinity }, asked = Date.now();
   try {
-    const u = new SpeechSynthesisUtterance(text), v = voiceNow(); if (v) u.voice = v; u.lang = v?.lang || 'en-US'; u.pitch = .5; u.rate = .92; u.volume = loud;
-    u.onstart = () => { primed = true; }; u.onend = u.onerror = () => { if (audio && audio.state !== 'running') audio.resume(); }; // speech can pause the other sounds
-    tts.cancel(); saying = u; tts.speak(u);
-  } catch { /* silent */ }
+    await loadVoice(); if (saying !== me) return; if (Date.now() - asked > 3000) { saying = null; return; } // still on its way: too late for this set
+    const list = pack ? lines.map(l => [l].flat().map(clipsFor)).filter(l => !l.includes(null)).map(l => l.flat()) : [], ready = await Promise.all(list.map(l => Promise.all(l.map(clip))));
+    if (saying !== me) return; if (!ready.length || audio?.state !== 'running') { saying = null; return; }
+    const out = audio.createGain(); out.gain.value = 1.15; out.connect(room()); let t = audio.currentTime + .02;
+    me.out = out; me.said = list; me.nodes = ready.flatMap(l => { const all = l.map(c => { const n = audio.createBufferSource(); n.buffer = c.buf; n.connect(out); n.start(t, c.from, c.len); t += c.len + .015; return n; }); t += .13; return all; }); me.end = t;
+  } catch { if (saying === me) saying = null; }
 }
-function hush() { clearTimeout(calling); try { if (tts?.speaking || tts?.pending) tts.cancel(); } catch { /* silent */ } }
+const talking = () => !!saying && (audio?.currentTime ?? 0) < saying.end;
+function hush() {
+  clearTimeout(calling); const { out, nodes } = saying || {}; saying = null; if (!nodes) return;
+  try { const t = audio.currentTime; out.gain.setTargetAtTime(0, t, .015); nodes.forEach(n => n.stop(t + .1)); } catch { /* silent */ }
+}
 /** A deep drum with a little grit, right before the voice. */
 function drum() {
   try {
@@ -690,37 +723,36 @@ function drum() {
 }
 const SPOKEN = [[/\bohp\b/gi, 'overhead press'], [/\brdls?\b/gi, 'Romanian deadlift'], [/\bdbs?\b/gi, 'dumbbell'], [/\bbb\b/gi, 'barbell'], [/\bkb\b/gi, 'kettlebell'], [/\bez\b/gi, 'easy'], [/\s*[\/]\s*/g, ' or '], [/\s*[()]\s*/g, ', ']];
 const aloud = name => SPOKEN.reduce((t, [a, b]) => t.replace(a, b), name).replace(/(, )+$/, '').trim();
-/** What the announcer says about a set. brief: only what you need when the rest is over. */
+/** What the announcer says about a set, line by line. brief: only what you need when the rest is over. */
 function callFor(p, brief) {
   const { L } = p, warm = p.kind === 'warm', say = [], w = L.body && !warm ? 'Body weight' : p.weight == null ? 'Pick your weight' : some(p.weight, 'pound') + (!warm && each(L.name) !== 'lb' ? ' each' : ''), n = p.reps;
   const fail = p.kind === 'fail' || !warm && L.kind === 'rir' && L.aim === 0 && p.last || p.kind === 'open' && !L.aim;
-  if (!brief && S.step === 0) say.push(aloud(L.name));
+  if (!brief && S.step === 0) say.push(!pack || clipsFor(L.name) ? L.name : S.at && 'Next lift');
   if (!brief) say.push(warm ? 'Warm-up' : p.last || p.kind === 'out' ? 'Last set' : `Set ${p.n}`);
-  if (p.kind === 'out') say.push('All out!'); else if (fail) say.push('Go to failure!');
+  if (p.kind === 'out') say.push('All out'); else if (fail) say.push('Go to failure');
   say.push(w);
   if (p.kind === 'out') say.push(n ? `Beat ${some(n, 'rep')}` : 'As many reps as you can');
   else if (p.kind === 'fail') say.push('As many reps as you can', ...(n ? [`${n} to go`] : []));
   else say.push(n == null ? 'Pick your reps' : some(n, 'rep'));
   if (!brief && !warm && !fail && L.aim && (p.kind === 'open' || L.kind === 'rir' && p.last)) say.push(`Leave ${L.aim} in the tank`);
-  return say.map(t => /[.!]$/.test(t) ? t : t + '.').join(' ');
+  return say.filter(Boolean);
 }
 /** Calls out the set that is up. The wait lets the sound of the button or the chime finish first. */
 function callOut(brief, wait = 420) {
-  clearTimeout(calling); if (!caller.on || !tts) return;
+  clearTimeout(calling); if (!caller.on) return;
   const id = [S.order[S.at], S.step].join();
   calling = setTimeout(() => {
-    if (!S || view !== 'session' || S.phase !== 'rest' && S.phase !== 'set' || [S.order[S.at], S.step].join() !== id || document.visibilityState !== 'visible' || brief && tts.speaking) return;
+    if (!S || view !== 'session' || S.phase !== 'rest' && S.phase !== 'set' || [S.order[S.at], S.step].join() !== id || document.visibilityState !== 'visible' || brief && talking()) return;
     drum(); calling = setTimeout(() => speak(callFor(now(), brief)), 260);
   }, wait);
 }
 /** The part of Settings about the announcer. */
 function announcer() {
-  if (!tts) return null;
-  const put = o => { caller = { ...caller, ...o }; LS.set('caller', caller); }, test = () => { unlockAudio(); drum(); speak('Last set. All out! 225 pounds. Beat 8 reps.'); };
+  const flip = () => { caller = { on: !caller.on }; LS.set('caller', caller); draw(); if (caller.on) test(); else hush(); }, note = t => { const e = document.querySelector('#voice'); if (e) e.textContent = t; };
+  const test = async () => { unlockAudio(); if (!pack) { note('Loading…'); await loadVoice(); note(pack ? '' : 'Needs a connection once'); } if (pack && caller.on) { drum(); calling = setTimeout(() => speak(['Last set', 'All out', '225 pounds', 'Beat 8 reps']), 260); } };
   return [h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Announcer'),
-    h('button', { class: 'opt', role: 'switch', id: 'caller', 'aria-checked': String(caller.on), tap: () => { put({ on: !caller.on }); draw(); caller.on ? test() : hush(); } }, h('span', {}, 'Call out my next set', h('small', {}, 'Weight and reps when a rest starts and when it ends, and your results after the workout')), h('span', {}, caller.on ? 'On' : 'Off')),
-    caller.on && h('button', { class: 'opt', tap: () => openSheet('Pick a voice', ...voices().map(v => h('button', { class: 'opt', tap: e => { put({ voice: v.voiceURI }); test(); e.currentTarget.parentNode.querySelectorAll('.opt').forEach(b => b.lastChild.textContent = b === e.currentTarget ? 'In use' : 'Hear it'); } }, h('span', {}, voiceName(v)), h('span', {}, v === voiceNow() ? 'In use' : 'Hear it'))), h('button', { class: 'big alt', style: 'margin-top:16px', tap: () => { closeSheet(); draw(); } }, 'Done')) }, h('span', {}, 'Voice'), h('span', {}, voiceName(voiceNow()))),
-    caller.on && h('button', { class: 'opt', tap: test }, h('span', {}, 'Hear it')), h('div', { style: 'height:18px' })];
+    h('button', { class: 'opt', role: 'switch', id: 'caller', 'aria-checked': String(caller.on), tap: flip }, h('span', {}, 'Call out my next set', h('small', {}, 'Weight and reps when a rest starts and when it ends, and your results after the workout')), h('span', {}, caller.on ? 'On' : 'Off')),
+    caller.on && h('button', { class: 'opt', tap: test }, h('span', {}, 'Hear it'), h('span', { id: 'voice', role: 'status' })), h('div', { style: 'height:18px' })];
 }
 
 /* ---------- how a lift is done ---------- */
@@ -1400,9 +1432,13 @@ function inTurn(list, from) {
 }
 /** The announcer reads out how it went. */
 function callResults(wait) {
-  clearTimeout(calling); if (!caller.on || !tts) return;
-  const list = scores(), R = rank(list), best = list.filter(r => r.best).map(r => aloud(r.name)), say = [`Day ${S.day} done`, R.mark && `Rank ${R.mark}`, R.of && (R.hit === R.of ? R.of === 1 ? 'Target hit' : `All ${R.of} targets hit` : `${R.hit} of ${some(R.of, 'target')} hit`), best.length && `New best on ${all(best)}`].filter(Boolean).map(t => t + '.').join(' ');
-  calling = setTimeout(() => { if (S?.phase === 'end' && view === 'done' && document.visibilityState === 'visible') speak(say); }, wait);
+  clearTimeout(calling); if (!caller.on) return;
+  calling = setTimeout(async () => {
+    await loadVoice(); if (!pack || S?.phase !== 'end' || view !== 'done' || document.visibilityState !== 'visible') return;
+    const list = scores(), R = rank(list), best = list.filter(r => r.best).map(r => r.name), known = best.filter(clipsFor);
+    speak([`Day ${S.day} done`, R.mark && `Rank ${R.mark}`, R.of && (R.hit === R.of ? R.of === 1 ? 'Target hit' : `All ${R.of} targets hit` : `${R.hit} of ${some(R.of, 'target')} hit`),
+      best.length && (known.length ? ['New best on', ...known.flatMap((n, i) => i && i === best.length - 1 ? ['and', n] : n), known.length < best.length && 'and more'].filter(Boolean) : 'New best')].filter(Boolean));
+  }, wait);
 }
 
 /* ---------- sheets that slide over a screen ---------- */
@@ -2077,7 +2113,7 @@ const renewed = LS.get('renewed', '');
 if (renewed) { localStorage.removeItem('lift.renewed'); if (conn) { view = 'settings'; if (renewed !== RELEASED) tellNews('new'); else news = 'The new version is not ready yet. Try again in a few minutes.'; } }
 if (location.search) { opened(location.href); history.replaceState(null, '', location.pathname); }
 navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) { draw(); sync(); } });
-tts?.getVoices(); // iPhones and Chrome load the list only once asked
+if (caller.on) loadVoice();
 plainIcon(); draw(); loadMoves(); sync();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.().catch(() => {});
