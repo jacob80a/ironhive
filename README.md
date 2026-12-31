@@ -180,6 +180,25 @@ When `script.txt` changes, replace the code in Extensions > Apps Script and save
 
 Never share your key. To replace it, run `resetKey`, then `setup`.
 
+### Without pasting
+
+On a Mac with [Node](https://nodejs.org), every push to `main` can do all of that for you. `deploy/sheet.mjs` puts the pushed `script.txt` into your spreadsheet's Apps Script, makes a new version and points the web app at it. If the web app does not answer afterwards, it goes back to the version before. If the script cannot be deployed, nothing is pushed.
+
+One-time setup:
+
+1. Turn on the Google Apps Script API at https://script.google.com/home/usersettings.
+2. Run `npx @google/clasp login` and choose the Google account that owns the spreadsheet. This saves a key to your scripts in `~/.clasprc.json`. Treat it like a password.
+3. Make the file `~/.config/ironhive/deploy.env` with two lines. The Script ID is in Apps Script under Project Settings. The Deployment ID is under Deploy > Manage deployments.
+   ```
+   IRONHIVE_SCRIPT_ID=...
+   IRONHIVE_DEPLOYMENT_ID=...
+   ```
+4. In this folder, run `git config core.hooksPath deploy/hooks`.
+
+When a new script needs another permission from Google, the push stops and says so. Run `setup` once in Apps Script and approve it, run `node deploy/sheet.mjs --approved`, then push again.
+
+This runs on your own Mac on purpose. Do not add a self-hosted GitHub runner to this repo: it is public, so a stranger's pull request could run code on your computer.
+
 ## Changing the app
 
 After changing files, set `VERSION` at the top of `sw.js` and `RELEASED` at the top of `app.js` to the current date and time, so phones pick them up. Both must be the same. If you change a file in `moves`, `clips` or `voice`, raise its number under `KEPT` there too.

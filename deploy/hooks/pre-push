@@ -1,0 +1,9 @@
+#!/bin/sh
+# Before a push to main, puts the script.txt being pushed into the spreadsheet, so the app never gets ahead of it.
+# If that fails, nothing is pushed. Switched on for this folder by: git config core.hooksPath deploy/hooks
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+while read -r _ sha ref _; do
+  [ "$ref" = refs/heads/main ] || continue
+  case "$sha" in *[!0]*) ;; *) continue ;; esac
+  git show "$sha:script.txt" | node deploy/sheet.mjs --stdin || exit 1
+done
