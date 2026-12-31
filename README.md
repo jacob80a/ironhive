@@ -53,6 +53,7 @@ If the app or your phone is gone, open the app again, enter the URL and key, and
 | Cardio | Cardio |
 | Rest times in seconds, and reminder times. You can change them here or in the app | App settings |
 | The reminders you got and did not clear yet, 20 at most | Reminders |
+| What went to Strava, with a link to each | Strava |
 
 To see the URL and key again, run `setup` in Extensions > Apps Script. Only a workout you are in the middle of, and entries waiting for a signal, are on the phone alone.
 
@@ -133,6 +134,30 @@ What to expect:
 - If you also type a workout in, it is kept once: same day, same type and about the same length count as one.
 - A row you delete from the Cardio tab does not come back.
 - The key lasts a year at most. Garmin emails you a week before. Make a new one and repeat steps 3 and 4.
+
+## Send workouts to Strava
+
+Optional. Your spreadsheet sends every finished workout to Strava by itself: your lifts with each exercise, set, rep and weight, together with the heart rate and calories from your Garmin, and everything else the watch recorded in its original file.
+
+You need a paid Strava subscription, because Strava asks for one to use its API. For heart rate and cardio, connect Garmin first (above).
+
+1. In Ironhive open **Settings > Strava > Send workouts to Strava**.
+2. Follow the link to https://www.strava.com/settings/api and create an app. Any name and website will do. **Authorization Callback Domain** must be `script.google.com`. If Strava asks for an icon, use `icon-512.png` from this repository.
+3. Copy the Client ID and Client Secret into Ironhive and tap **Next**, then **Open Strava** and allow it with every box ticked. The secret is kept in your script's properties. It is not stored on the phone and never comes back to it.
+4. Back in Ironhive, wait for the Garmin check. Then turn off **Activities** for Strava in Garmin Connect, under your connected apps. Garmin only has one switch for everything, and with both on you would get each workout twice.
+5. Tap **I turned it off, start sending**.
+
+What to expect:
+
+- Record your lifting as a **Strength** activity on the watch. Ironhive matches it to your sets by time. Other kinds of recordings are sent as they are.
+- A timer in your script looks every 15 minutes. Cardio goes a few minutes after the watch has synced. Lifts go 10 minutes after you and the watch are both done.
+- No recording from the watch? Your lifts go without heart rate after six hours. A strength recording without any sets in Ironhive goes as it is after three hours.
+- Only workouts that start after you turn this on are sent. The Strava tab keeps what was sent, so nothing goes twice.
+- Strava has its own list of exercises. Yours are matched to the closest one, and the description lists them under your own names.
+- Strava takes sets only when a workout is uploaded. If you change a set afterwards, change it on Strava too.
+- Activities that reached Garmin from another service, such as Zwift, are left out.
+
+To stop, tap **Stop sending to Strava** in Settings and turn Garmin's sharing back on.
 
 ## Exercise pictures
 

@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-30 20:00';
+const RELEASED = '2026-12-30 20:35';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -17,6 +17,7 @@ let conn = LS.get('conn', null);      // {url, key, tab}
 let grid = LS.get('grid', []);        // the training tab as shown in the sheet
 let tabs = LS.get('tabs', []);        // every training tab in the sheet: [{ name, days }]
 let cardio = LS.get('cardio', []);
+let strava = LS.get('strava', null);  // what the sheet says about sending to Strava: { step: off, ready or on, name, message, last }
 let garmin = LS.get('garmin', null);  // null: not set up. Otherwise { on: true, at, message } from the last time it was asked
 let log = LS.get('log', []);          // every logged lift with its date: [id, time, week, day, name, weight, 'reps, reps', instead of], id is 'tab week-row'
 log = named(log);
@@ -325,7 +326,7 @@ async function sync(how) {
       const was = ahead();
       grid = j.grid || []; cardio = j.cardio; log = j.log ? named(j.log) : addLifts(log, sent); if (!j.tab || j.tab === S?.tab) follow(was); LS.set('grid', grid); LS.set('cardio', cardio); LS.set('log', log);
       garmin = j.garmin ? garmin || { on: true } : null; LS.set('garmin', garmin);
-      script = j.can || 1; LS.set('script', script); pushKey = j.push || ''; LS.set('pushkey', pushKey); inbox = j.reminders || []; LS.set('inbox', inbox);
+      script = j.can || 1; LS.set('script', script); pushKey = j.push || ''; LS.set('pushkey', pushKey); inbox = j.reminders || []; LS.set('inbox', inbox); gotStrava(j.strava);
       // The sheet keeps your rest and reminder times. The first time, it gets the ones from this phone.
       const settle = (op, theirs, take) => { if (!sendable(op) || queue.some(o => o.type === op.type)) return; if (theirs) take(theirs); else { queue = [...queue, op]; LS.set('queue', queue); } };
       settle(restsOp(), j.rests, x => { rests = { ...rests, ...x }; LS.set('rests', rests); });
@@ -580,8 +581,8 @@ function finishLift(p, left) {
   L.got = outcome(L, sets, left);
   const v = verdict(L);
   S.results = S.results.filter(r => r.row !== row); S.results.push({ row, name: L.name, say: tally(L), t: v.t, ok: v.ok });
-  if (L.own) save({ type: 'own', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, instead: L.instead, weight: L.weight, sets, at: Date.now() });
-  else save({ type: 'lift', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, weight: L.weight, norm: L.norm, goal: sets.length, got: L.got, reps: sets.at(-1), sets, at: Date.now() });
+  if (L.own) save({ type: 'own', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, instead: L.instead, weight: L.weight, sets, at: Date.now(), began: S.began });
+  else save({ type: 'lift', tab: S.tab, body: L.body, week: S.week, day: S.day, row, name: L.name, weight: L.weight, norm: L.norm, goal: sets.length, got: L.got, reps: sets.at(-1), sets, at: Date.now(), began: S.began });
   S.at++; S.step = 0;
   if (S.at >= S.order.length) return finish();
   rest(restFor(p), v); keep(); draw();
@@ -2157,6 +2158,54 @@ function opened(url) {
   view = 'today'; return true;
 }
 
+/* ---------- Strava ---------- */
+/* The sheet does the sending, also while this phone is in your pocket. Here you connect it once, and see what went out. */
+let garminTry = null, stravaSaid = '', atStrava = false; // garminTry: whether Garmin's files can be read, asked once before the last step
+function gotStrava(x) {
+  strava = x || null; LS.set('strava', strava);
+  if (atStrava && strava && strava.step !== 'off' && !strava.message) { atStrava = false; if (!sheetEl.hidden) shut(); } // you allowed it
+}
+/** Asks the sheet something about Strava. Returns its answer, or null after saying what went wrong. */
+async function askStrava(x, say) {
+  const to = conn;
+  try { const { j } = await ask(to, { strava: x }); if (conn?.url !== to.url) return null; gotStrava(j.strava); return j; }
+  catch (e) { say(e.code === 'error' ? e.message : e.code === 'key' ? 'The key does not match.' : 'No connection. Try again when you have signal.'); return null; }
+}
+const outside = (href, ...kids) => h('a', { href, target: '_blank', rel: 'noopener' }, ...kids);
+/** First your own Strava app, then Strava's own page where you allow it. */
+function stravaKeys() {
+  const id = h('input', { id: 'sid', inputmode: 'numeric', autocomplete: 'off', autocapitalize: 'off', spellcheck: false }), secret = h('input', { id: 'ssecret', type: 'password', autocomplete: 'off' }), err = h('p', { class: 'err', role: 'alert' });
+  const next = h('button', { class: 'big', tap: async () => {
+    err.textContent = ''; next.disabled = true; next.textContent = 'One moment';
+    const j = await askStrava({ id: id.value.trim(), secret: secret.value.trim(), url: conn.url }, t => { err.textContent = t; });
+    if (j?.go) return stravaAllow(j.go); next.disabled = false; next.textContent = 'Next';
+  } }, 'Next');
+  openSheet('Connect Strava', h('ol', { class: 'steps' }, h('li', {}, 'Open ', outside('https://www.strava.com/settings/api', 'strava.com/settings/api'), ' and sign in.'), h('li', {}, 'Create an app. Pick any name and website. For Authorization Callback Domain, enter ', h('b', {}, 'script.google.com')), h('li', {}, 'Copy its Client ID and Client Secret here. They are kept in your spreadsheet\u2019s script, not on this phone.')),
+    h('label', { for: 'sid' }, 'Client ID'), id, h('label', { for: 'ssecret' }, 'Client Secret'), secret, err, next);
+}
+function stravaAllow(go) {
+  atStrava = true; const err = h('p', { class: 'err', role: 'status' });
+  openSheet('Allow it on Strava', h('p', {}, 'Strava opens and asks whether Ironhive may upload for you. Leave every box ticked, then come back here.'), h('a', { class: 'big', href: go, target: '_blank', rel: 'noopener' }, 'Open Strava'), err,
+    h('button', { class: 'link', style: 'width:100%', tap: async () => { err.textContent = 'Looking'; const j = await askStrava({ look: true }, t => { err.textContent = t; }); if (j && atStrava) err.textContent = 'Strava has not said yes yet.'; else if (j) draw(); } }, 'I allowed it'));
+}
+async function stravaAgain() { stravaSaid = 'One moment'; draw(); const j = await askStrava({ again: true, url: conn.url }, t => { stravaSaid = t; }); if (j?.go) { stravaSaid = ''; stravaAllow(j.go); } else if (view === 'settings') draw(); }
+async function stravaTry() { garminTry = { busy: true }; const j = await askStrava({ check: true }, t => { garminTry = { ok: false, message: t }; }); if (j) garminTry = j.garmin; if (view === 'settings' && sheetEl.hidden) draw(); }
+async function stravaDo(x) { stravaSaid = 'One moment'; draw(); if (await askStrava(x, t => { stravaSaid = t; })) stravaSaid = ''; if (view === 'settings') draw(); }
+/** The part of Settings about Strava. */
+function stravaPart() {
+  if (script < 7 || !strava) return null;
+  const say = t => t && h('p', { class: 'mute', role: 'status', style: 'margin:8px 0 0' }, t), { step, name, message, last } = strava, stop = h('button', { class: 'opt', tap: () => really('Stop sending to Strava?', 'New workouts stay in your spreadsheet only. What is on Strava already stays there. Garmin does not send anything either until you turn its sharing back on.', 'Stop sending', () => { garminTry = null; stravaDo({ off: true }); }, 'Keep sending') }, h('span', {}, 'Stop sending to Strava'));
+  if (step === 'ready' && !garminTry) stravaTry();
+  const kids = step === 'off' ? [h('button', { class: 'opt', id: 'strava', tap: stravaKeys }, h('span', {}, 'Send workouts to Strava', h('small', {}, 'Lifts with every set and your heart rate, and the rest of your Garmin')), h('span', {}, 'Off'))]
+    : step === 'ready' ? [h('p', {}, `Connected${name ? ' as ' + name : ''}. Nothing is sent yet.`), garminTry.busy ? say('Checking your Garmin') : garminTry.ok || garminTry.off ? null : say(garminTry.message),
+      garminTry.ok ? [say(garminTry.message), h('p', { style: 'margin-top:8px' }, h('b', {}, 'Last step: '), 'in Garmin Connect, find Strava under your connected apps and turn off Activities. Otherwise every workout shows up twice.'), h('button', { class: 'opt', id: 'strava', tap: () => stravaDo({ start: true }) }, h('span', {}, 'I turned it off, start sending'))]
+        : garminTry.off ? [say('No Garmin is connected to your spreadsheet, so only your lifts are sent.'), h('button', { class: 'opt', id: 'strava', tap: () => stravaDo({ start: true }) }, h('span', {}, 'Start sending'))]
+        : garminTry.busy ? null : h('button', { class: 'opt', tap: () => { stravaTry(); draw(); } }, h('span', {}, 'Check again')), h('button', { class: 'opt', tap: () => { garminTry = null; stravaDo({ off: true }); } }, h('span', {}, 'Disconnect Strava'))]
+    : [message ? h('p', { class: 'err', role: 'status', style: 'margin:0' }, message) : null, message && /connect again/.test(message) ? h('button', { class: 'opt', id: 'strava', tap: stravaAgain }, h('span', {}, 'Connect again')) : null,
+      last.length ? last.slice(0, 3).map(([at, what, status, link]) => { const kids = [h('span', {}, what, h('small', {}, `${noteTime(at)}. ${/^Sending/.test(status) ? 'On its way' : status}`)), link && h('span', {}, 'View')]; return link ? h('a', { class: 'opt', href: link, target: '_blank', rel: 'noopener' }, ...kids) : h('div', { class: 'opt' }, ...kids); }) : message ? null : h('p', { class: 'mute' }, 'On. Your next workout goes to Strava within half an hour after your watch has synced.'), stop];
+  return [h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Strava'), ...kids.flat(2), say(stravaSaid), h('div', { style: 'height:18px' })];
+}
+
 /* ---------- updates ---------- */
 /* The phone keeps its own copy of the app (sw.js). It looks for a newer one each time the app opens, but what is on screen stays the old one until the next time.
    This looks right away, waits until the new copy is complete and starts the app again with it. A workout is kept, as it is when you close the app. */
@@ -2205,7 +2254,7 @@ function connect() {
   return h('div', { class: 'scr' + (first ? '' : ' split') }, h('div', { class: 'fill scroll' + (first ? '' : ' both'), style: 'justify-content:flex-start' }, h('div', { class: 'lead' }, h('h1', { class: 'wear', style: first ? 'margin:18px 0 10px;font-size:clamp(64px,21vw,92px);flex:none' : 'font-size:56px;margin:10px 0;flex:none' }, first ? NAME : 'Settings'), first ? null : syncs, first ? h('p', { class: 'mute' }, 'Guided lifting that runs on your own copy of any Stronger By Science spreadsheet. Connect once on this phone, or try the demo first.') : demo ? h('p', { class: 'mute' }, 'You are in the demo. Connect a spreadsheet to use your own plan.') : null,
     // iPhone keeps Safari's storage and the Home Screen app's storage apart, so connecting in Safari does not carry over.
     first && navigator.standalone === false ? h('p', { class: 'mute', style: 'margin-top:12px' }, 'You are in the browser. Tap Share, then Add to Home Screen, and connect in that app instead. It will remember you. A connection made here does not carry over.') : null,
-    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, behind, using, demo ? null : reminders(), announcer(), soundSwitch(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
+    h('label', { for: 'u' }, 'Web app URL'), u, h('label', { for: 'k' }, 'Key'), k, err, first ? version() : null), first ? null : h('div', { class: 'aside', style: 'margin-top:14px' }, behind, using, demo ? null : reminders(), demo ? null : stravaPart(), announcer(), soundSwitch(), h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Rest times'), R, garmin && h('p', { class: 'mute by', style: 'margin-bottom:0' }, garminText()), h('p', { class: 'mute by' }, 'Exercise drawings: Workout Guide by Bryl Lim, based on Everkinetic, CC BY-SA 4.0.'))),
     save1 = h('button', { class: 'big', tap: () => {
       const url = u.value.trim(), key = k.value.trim();
       if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { err.textContent = 'The URL should start with https://script.google.com/macros/s/ and end in /exec.'; return; }
@@ -2214,7 +2263,7 @@ function connect() {
       const lost = other && !demo ? [queue.length && `${some(queue.length, 'entry has', 'entries have')} not reached your current spreadsheet yet`, S && S.phase !== 'end' && 'you are in the middle of a workout'].filter(Boolean).join(', and ') : '';
       if (lost && !sure) return really('Switch spreadsheets?', `${lost[0].toUpperCase() + lost.slice(1)}. That will be lost.`, 'Switch', () => { sure = true; save1.click(); }, 'Stay here');
       if (!LS.set('conn', next)) { err.textContent = 'This phone would not save the connection, so you would have to enter it every time. Turn off Private Browsing, or allow cookies for this site, then try again.'; return; }
-      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; shared = ''; inbox = []; readTo = 0; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo', 'shared', 'inbox', 'readto'].forEach(k => localStorage.removeItem('lift.' + k)); }
+      if (other) { grid = []; tabs = []; cardio = []; log = []; queue = []; refused = []; S = null; past = []; want = null; chosen = null; month = 0; garmin = null; strava = null; garminTry = null; script = 0; prep = null; checked = 0; heard = ''; alerts = null; pushKey = ''; shared = ''; inbox = []; readTo = 0; ['grid', 'tabs', 'cardio', 'log', 'queue', 'session', 'chart', 'garmin', 'strava', 'script', 'prep', 'checked', 'push', 'pushkey', 'undo', 'shared', 'inbox', 'readto'].forEach(k => localStorage.removeItem('lift.' + k)); }
       conn = next; problem = ''; view = 'home'; draw(); sync();
     } }, first || demo ? 'Connect' : 'Save'), first ? h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { conn = { demo: true }; LS.set('conn', conn); view = 'home'; sync(); } }, 'Try the demo')) : h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { view = 'home'; dir = 'bak'; draw(); } }, 'Back'), navigator.share && h('button', { class: 'link', tap: () => navigator.share({ title: NAME, url: location.href.split('#')[0] }).catch(() => {}) }, 'Share app')));
 }
