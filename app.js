@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-30 20:35';
+const RELEASED = '2026-12-31 09:46';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -309,7 +309,7 @@ async function sync(how) {
   const list = queue.filter(sendable), sent = [...list.filter(o => !again(o)), ...list.filter(again)].slice(0, 100), asked = conn, before = problem;
   let same = false;
   try {
-    const { j, text } = await ask(conn, { tab: conn.tab, ops: sent }, line);
+    const { j, text } = await ask(conn, { tab: conn.tab, ops: sent, zone: Intl.DateTimeFormat().resolvedOptions().timeZone }, line);
     if (me !== turn) return;
     refused = [...refused.filter(b => !sent.includes(b.op)), ...(j.bad || []).map(b => ({ op: sent[b.i], message: b.message }))].filter(b => queue.includes(b.op));
     queue = queue.filter(o => !sent.includes(o) || again(o)); LS.set('queue', queue);

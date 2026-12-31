@@ -186,6 +186,7 @@ function doPost(e) {
         const ss = SpreadsheetApp.openById(props.getProperty('SHEET'));
         // One entry the sheet cannot take must not hold up the others. The app shows it to you.
         const bad = [];
+        keepZone(props, req.zone);
         (req.ops || []).slice(0, 100).forEach((op, i) => {
           try {
             if (op.type === 'cardio') saveCardio(ss, op);
@@ -595,7 +596,7 @@ function sendStrava() {
         }
         let r = null;
         if (job.sets) {
-          const zone = a ? garminTime(a.startTimeLocal) - garminTime(a.startTimeGMT) : offset(ss, job.start), body = stravaLifts(job, zone || 0, file && file.type === 'fit' ? fitHeart(file.bytes) : []);
+          const zone = a ? garminTime(a.startTimeLocal) - garminTime(a.startTimeGMT) : offset(props.getProperty('ZONE') || ss.getSpreadsheetTimeZone(), job.start), body = stravaLifts(job, zone || 0, file && file.type === 'fit' ? fitHeart(file.bytes) : []);
           r = stravaUpload(props, Utilities.newBlob(JSON.stringify(body), 'application/json', 'ironhive.json'), 'json', 'ironhive-' + job.start, { sport_type: 'WeightTraining', name: name, description: stravaNotes(job.sets) });
         }
         // Not lifts, or lifts that Strava could not read: what the watch recorded goes as it is.
@@ -684,7 +685,13 @@ function stravaLifts(job, zone, heart) {
 
 /** Garmin writes its times as 2026-08-31 22:01:18. */
 function garminTime(s) { const m = /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)/.exec(String(s || '')); return m ? Date.parse(m[1] + 'T' + m[2] + 'Z') : 0; }
-function offset(ss, at) { const z = Utilities.formatDate(new Date(at), ss.getSpreadsheetTimeZone(), 'Z'), m = /^([+-])(\d\d)(\d\d)$/.exec(z); return m ? (m[1] === '-' ? -1 : 1) * (m[2] * 60 + +m[3]) * 6e4 : 0; }
+/** Where your phone is. The spreadsheet has a time zone of its own, and that may be the one of whoever made the template. */
+function keepZone(props, zone) {
+  if (typeof zone !== 'string' || !/^[\w+\/-]{2,60}$/.test(zone) || zone === props.getProperty('ZONE')) return;
+  try { Utilities.formatDate(new Date(), zone, 'HH'); props.setProperty('ZONE', zone); } catch (err) { /* not a real one */ }
+}
+/** Milliseconds a time zone is ahead of UTC at that moment. */
+function offset(zone, at) { const z = Utilities.formatDate(new Date(at), zone, 'Z'), m = /^([+-])(\d\d)(\d\d)$/.exec(z); return m ? (m[1] === '-' ? -1 : 1) * (m[2] * 60 + +m[3]) * 6e4 : 0; }
 /** The file your watch made: { blob, bytes, type }. Null when there is none, such as for an activity you typed in at Garmin. */
 function garminFile(props, id) {
   const res = garminAsk(props, '/download-service/files/activity/' + id, '*/*'), code = res.getResponseCode();
