@@ -64,6 +64,10 @@ body.out #bg .fade{background:radial-gradient(110% 70% at 50% 48%,#5c0713b3 0,#4
 .bars b{display:block;height:100%;background:var(--ink);transition:width .4s}
 .x{width:44px;height:44px;font-size:26px;flex:none}
 .top .x{width:50px;background:var(--steel);clip-path:var(--hex);font-size:22px}
+.eta{flex:none;text-align:end;font-size:13px;font-weight:600;line-height:1.1;color:var(--mute)}
+.eta span{display:block}
+.eta b{display:block;color:var(--ink);font:italic 800 25px/1 Num,Impact,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap}
+.out .eta{color:#ffe4df}
 
 /* the set */
 /* you are lifting right now: a beating mark and a running clock */
@@ -592,6 +596,7 @@ th:first-child,td:first-child{text-align:start;padding-left:0}
 .home .hive svg{max-height:21vh}.home .lead{padding-bottom:0}.when{min-height:36px;padding-top:4px;font-size:15px;column-gap:8px}
 }
 @media (min-width:560px) and (max-height:500px){
+.eta span,.eta b{display:inline}.eta b{font-size:22px;margin-left:4px}
 .live{margin:0 auto 1px;padding:1px 14px 1px 10px;font-size:14px}.live b{font-size:16px;min-width:30px}
 .sess .bar{--h:14px;margin-top:1px}.sess .bar{font-size:14px;gap:9px}.set .pair span{line-height:1.05}.set .which{line-height:1.1}.sess .big{min-height:50px}
 .foot{margin-top:5px;gap:5px}.foot .link{padding:0 3px;font-size:14px}.sync{margin-top:4px;min-height:30px;font-size:14px}

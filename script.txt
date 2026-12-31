@@ -189,7 +189,7 @@ function doPost(e) {
         });
         SpreadsheetApp.flush();
         const tabs = planTabs(ss), pick = n => tabs.find(t => t.name === n), tab = (pick(req.tab) || pick('4x') || tabs[0]).name;
-        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 5, rests: readRests(ss), remind: readRemind(ss), push: pushKey(props), reminders: readNotes(ss) };
+        out = { ok: true, tabs: tabs, tab: tab, bad: bad, grid: readPlan(ss, tab), cardio: readCardio(ss), log: readSets(ss), garmin: !!props.getProperty('GARMIN_KEY'), can: 6, rests: readRests(ss), remind: readRemind(ss), push: pushKey(props), reminders: readNotes(ss) };
       } finally { lock.releaseLock(); }
     }
   } catch (err) {
@@ -415,8 +415,8 @@ function garminImport(ss, props, got) {
 /* ---------- reminders ---------- */
 /* Your phone writes the message for each training day and leaves it here. A timer looks every five minutes whether one is due,
    checks in the sheet that the workout is really not done yet, and sends it straight to Apple's or Google's push service. */
-const REMIND = { am: 'Reminder: workout today', pm: 'Reminder: not done yet', off: 'Reminder: make-up on a day off' };
-const REMIND_AT = { am: '07:00', pm: '20:30', off: 'on' };
+const REMIND = { am: 'Reminder: workout today', pm: 'Reminder: not done yet', off: 'Reminder: make-up on a day off', rest: 'Notification: rest is over' };
+const REMIND_AT = { am: '07:00', pm: '20:30', off: 'on', rest: 'on' }, SWITCH = ['off', 'rest'];
 const PUSH_HOSTS = /^https:\/\/([\w-]+\.)*(push\.apple\.com|fcm\.googleapis\.com|push\.services\.mozilla\.com|notify\.windows\.com)\//;
 
 /** Reminder times as { am: '07:00', pm: 'off', off: 'on' }, or null while the App settings tab has none. An empty cell means off. */
@@ -428,7 +428,7 @@ function readRemind(ss) {
     const row = rows.find(r => r[0].trim() === REMIND[k]); if (!row) continue;
     const v = row[1].trim(), t = v.match(/^(\d{1,2})(?::(\d\d))?(?::\d\d)?\s*([ap])?\.?(?:m\.?)?$/i);
     if (/^(off|no|false)?$/i.test(v)) out[k] = 'off';
-    else if (k === 'off') out[k] = 'on';
+    else if (SWITCH.includes(k)) out[k] = 'on';
     else if (t) { const hour = t[3] ? t[1] % 12 + (/p/i.test(t[3]) ? 12 : 0) : +t[1]; if (hour < 24 && +(t[2] || 0) < 60) out[k] = ('0' + hour).slice(-2) + ':' + (t[2] || '00'); }
   }
   return Object.keys(out).length ? out : null;
@@ -436,8 +436,8 @@ function readRemind(ss) {
 function saveRemind(ss, op) {
   const list = Object.keys(REMIND).filter(k => op.remind && op.remind[k] != null).map(k => {
     const v = String(op.remind[k]), t = v.match(/^([01]\d|2[0-3]):([0-5]\d)$/);
-    if (v !== 'off' && !(k === 'off' ? v === 'on' : t)) throw new Error('Bad reminder time');
-    return [REMIND[k], v === 'off' ? 'Off' : v === 'on' ? 'On' : (t[1] % 12 || 12) + ':' + t[2] + (t[1] < 12 ? ' AM' : ' PM'), k === 'off' ? 'On or Off' : 'A time such as 7:00 AM, or Off'];
+    if (v !== 'off' && !(SWITCH.includes(k) ? v === 'on' : t)) throw new Error('Bad reminder time');
+    return [REMIND[k], v === 'off' ? 'Off' : v === 'on' ? 'On' : (t[1] % 12 || 12) + ':' + t[2] + (t[1] < 12 ? ' AM' : ' PM'), SWITCH.includes(k) ? 'On or Off' : 'A time such as 7:00 AM, or Off'];
   });
   saveSettings(ss, list);
 }
@@ -489,6 +489,7 @@ function timer(on) {
 
 /** What a phone asks: turn reminders on or off, or here are the newest messages. */
 function pushRequest(props, p) {
+  if (p.rest) return restCall(props, p.rest);
   let subs = stored(props, 'PUSH_SUBS', []);
   if (p.off) {
     subs = subs.filter(s => s.endpoint !== p.off); props.setProperty('PUSH_SUBS', JSON.stringify(subs));
@@ -516,6 +517,22 @@ function pushRequest(props, p) {
   const sent = pushSend(props, sub, message, p.app + '?note=1');
   if (!sent.ok) changeNotes(() => dropNote(ss, id));
   return { on: !sent.gone, sent: sent.ok, message: sent.message };
+}
+
+/** A rest is running and the app is not on your screen. This request stays open until the rest is over and then sends the notification, because a timer
+    in Apps Script can be a minute late. Coming back to the app calls it off. It takes no lock, so everything else goes on in the meantime. */
+function restCall(props, r) {
+  const came = Date.now(), cache = CacheService.getScriptCache(), name = id => 'rest ' + String(id).slice(0, 40);
+  if (r.off) { cache.put(name(r.off), 'off', 900); return { on: true }; }
+  const sub = stored(props, 'PUSH_SUBS', []).find(s => s.endpoint === r.to), plan = stored(props, 'PUSH_PLAN', null), off = () => cache.get(name(r.id));
+  if (!sub || !plan) return { on: false, sent: false };
+  // The time it took to get here is part of the rest. If the phone's clock is wrong, two seconds is a fair guess. It leaves a little early, for the way to your phone.
+  const way = came - Number(r.sent), end = came + num(r.ms, 0, 330000, 'rest') - (way >= 0 && way < 15000 ? way : 2000) - 700;
+  const ready = pushPack(props, sub, { title: String(r.title || '').slice(0, 120), body: String(r.body || '').slice(0, 300), tag: 'rest' }, plan.app);
+  for (let left; (left = end - Date.now()) > 0;) { if (off()) return { on: true, sent: false }; Utilities.sleep(Math.min(left, 10000)); }
+  if (off()) return { on: true, sent: false };
+  const sent = pushPost(props, sub, ready); if (!sent.ok) console.log('Rest is over: ' + sent.message);
+  return { on: !sent.gone, sent: sent.ok };
 }
 
 /** Runs every five minutes. Works out whether a reminder is due now, and sends it once. */
@@ -566,14 +583,20 @@ function stillOpen(ss, tab, note) {
 }
 
 /** Sends one message to one phone: { ok, gone, message }. */
-function pushSend(props, sub, message, url) {
+function pushSend(props, sub, message, url) { return pushPost(props, sub, pushPack(props, sub, message, url)); }
+/** Signs and seals a message, ready to go. A message with a tag is only worth something right now, and puts no number on the app's icon. */
+function pushPack(props, sub, message, url) {
   const keys = pushKeys(props), claim = { aud: sub.endpoint.match(/^https:\/\/[^\/]+/)[0], exp: Math.floor(Date.now() / 1000) + 43200, sub: url.split('?')[0] };
-  const note = { web_push: 8030, notification: { title: message.title, body: message.body, lang: 'en-US', dir: 'ltr', navigate: url, silent: false, app_badge: '1' } };
+  const note = { web_push: 8030, notification: { title: message.title, body: message.body, lang: 'en-US', dir: 'ltr', navigate: url, silent: false } };
+  Object.assign(note.notification, message.tag ? { tag: message.tag } : { app_badge: '1' });
   const head = [{ typ: 'JWT', alg: 'ES256' }, claim].map(x => toBase64(utf8(JSON.stringify(x)))).join('.'), jwt = head + '.' + toBase64(ecSign(keys.d, utf8(head)));
-  const res = UrlFetchApp.fetch(sub.endpoint, {
+  return {
     method: 'post', contentType: 'application/octet-stream', payload: signed(pushSeal(utf8(JSON.stringify(note)), fromBase64(sub.p256dh), fromBase64(sub.auth))), muteHttpExceptions: true,
-    headers: { Authorization: 'vapid t=' + jwt + ', k=' + keys.pub, 'Content-Encoding': 'aes128gcm', TTL: '10800', Urgency: 'high', Topic: 'ironhive' }
-  }), code = res.getResponseCode();
+    headers: { Authorization: 'vapid t=' + jwt + ', k=' + keys.pub, 'Content-Encoding': 'aes128gcm', TTL: message.tag ? '180' : '10800', Urgency: 'high', Topic: message.tag ? 'restover' : 'ironhive' }
+  };
+}
+function pushPost(props, sub, ready) {
+  const res = UrlFetchApp.fetch(sub.endpoint, ready), code = res.getResponseCode();
   if (code >= 200 && code < 300) return { ok: true, message: '' };
   const gone = code === 404 || code === 410;
   if (gone) props.setProperty('PUSH_SUBS', JSON.stringify(stored(props, 'PUSH_SUBS', []).filter(s => s.endpoint !== sub.endpoint)));

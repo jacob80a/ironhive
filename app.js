@@ -2,7 +2,7 @@
 /* The name shown in the app. It is also in index.html and manifest.webmanifest. */
 const NAME = 'Ironhive';
 /* When this version was finished, shown in Settings. VERSION in sw.js has the same date and time: change both with every update. */
-const RELEASED = '2026-12-30 15:08';
+const RELEASED = '2026-12-30 18:02';
 const version = () => h('p', { class: 'mute', id: 'version' }, 'Version: ' + new Date(RELEASED.replace(' ', 'T')).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }));
 
 /* ---------- storage ---------- */
@@ -25,11 +25,11 @@ let S = LS.get('session', null);      // the workout in progress
 if (S && S.v !== 2) S = null;         // kept by an older version of the app
 if (S) { S.own ??= {}; S.off ??= {}; }
 let prep = LS.get('prep', null);      // changes to a workout you have not started yet: { tab, week, day, off, own }
-let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders. 4 saves each set as you do it. 5 keeps the reminders it sent
+let script = LS.get('script', 0);     // what the script in the sheet can do. 2 keeps skipped, swapped and added exercises, and rest times. 3 sends reminders. 4 saves each set as you do it. 5 keeps the reminders it sent. 6 tells you when a rest is over
 let checked = LS.get('checked', 0);   // when this phone last heard from the sheet
 let alerts = LS.get('push', null);    // while this phone wants reminders: { told }, the last messages the sheet got
 let inbox = LS.get('inbox', []), readTo = LS.get('readto', 0); // the reminders you did not clear yet, as [id, moment, title, message], and the newest one you looked at
-let remindAt = LS.get('remind', { am: '07:00', pm: '20:30', off: 'on' }), pushKey = LS.get('pushkey', '');
+let remindAt = { am: '07:00', pm: '20:30', off: 'on', rest: 'on', ...LS.get('remind', {}) }, pushKey = LS.get('pushkey', '');
 let caller = LS.get('caller', { on: false }); // the announcer. Kept on this phone
 let rests = LS.get('rests', { main: 180, aux: 120, acc: 90, warm: 45 });
 let refused = [];                     // entries the sheet would not take: [{ op, message }]
@@ -394,6 +394,7 @@ function beat() {
 function awake() {
   plainIcon();
   if (document.visibilityState !== 'visible') return;
+  restBack();
   if (view === 'done' && longOver()) { S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; }
   if (view === 'session' && S) { hold(); draw(); } else if (view === 'home') { date = today(); draw(); } // it may be another day by now
   misses = 0; if (syncing && Date.now() - tried > 4000) fresh(); else if (!syncing && Date.now() - tried > 2000 || problem) sync();
@@ -556,7 +557,7 @@ function restFor(p) { return p.kind === 'warm' ? rests.warm : CORE.test(p.L.name
 function rest(sec, msg) { S.phase = 'rest'; S.total = sec; S.until = Date.now() + sec * 1000; S.msg = msg || null; rang = false; callOut(); }
 function doneSet(reps, stop) {
   remember(); unlockAudio(); tock();
-  const p = now(), row = p.L.row;
+  const p = now(), row = p.L.row; paced(p);
   if (p.kind === 'out' || p.kind === 'fail') { S.phase = 'count'; S.entry = p.kind === 'out' ? p.L.target : S.reps[row].at(-1) ?? Math.ceil((p.L.target ?? 30) / p.L.lo); keep(); return draw(); }
   if (p.kind !== 'warm') { S.reps[row].push(reps); strike(...(tapAt || middle()), 1.1); }
   if (p.last || stop) return endLift(p);
@@ -588,6 +589,64 @@ function finishLift(p, left) {
 }
 function finish() { hush(); S.phase = 'end'; S.ended = Date.now(); keep(); view = 'done'; opening = [`Day ${S.day} done`, some(S.results.length, 'lift')]; draw(); if (calm.matches) drum(); callResults(calm.matches ? 500 : 1700); }
 function closeSession() { hush(); S = null; past = []; LS.set('session', null); LS.set('undo', past); view = 'home'; release(); draw(); sync(); share(); }
+
+/* ---------- when you will be done ---------- */
+/* Seconds for a set, for a warm-up, and to change to the next exercise. Measured in real workouts. The rests are your own. */
+const SET = 40, WARM = 30, MOVE = 45;
+/** How many sets it will be. A goal such as 4-6 counts as 5. */
+const likely = L => L.kind === 'sets' && L.aim != null ? Math.round((L.lo + L.hi) / 2) : L.lo;
+const work = (p, step) => (p.kind === 'warm' ? WARM : SET) + (step ? 0 : MOVE);
+/** What comes after the set you are at, in seconds: every rest, set and change of exercise that is left. */
+function after() {
+  let t = 0;
+  for (let i = S.at; i < S.order.length; i++) for (let k = i === S.at ? S.step : 0, end = false; !end && k < 100; k++) {
+    const p = stepOf(i, k); end = p.last || p.kind === 'open' && p.n >= likely(p.L);
+    if (i !== S.at || k !== S.step) t += work(p, k);
+    if (!end || i < S.order.length - 1) t += restFor(p);
+  }
+  return t;
+}
+/** You did a set. How long it took against the plan, with the rest before it, makes your pace. A long break counts as twice the plan at most. */
+function paced(p) {
+  const t = Date.now(), from = S.mark || (S.at || S.step ? 0 : S.began), want = (S.mark ? S.total || 0 : 0) + work(p, S.step), [did, planned] = S.pace || [0, 0];
+  if (from) S.pace = [did + Math.min((t - from) / 1000, want * 2), planned + want]; S.mark = t;
+}
+/** 1 is as planned, 1.2 takes a fifth longer. Your own pace counts for more as the workout goes on. */
+const pace = () => { const [did, planned] = S.pace || [0, 0]; return Math.min(1.6, Math.max(.6, (600 + did) / (600 + planned))); };
+/** The moment the last set will be done. rest: the seconds from after(). */
+function doneAt(rest) {
+  const k = pace() * 1000, own = work(now(), S.step) * k;
+  return (S.phase === 'rest' ? Math.max(S.until, Date.now()) + own : Math.max(begun().at + own, Date.now() + 1e4)) + rest * k;
+}
+let toGo = 0;
+function paintEnd() {
+  const e = document.getElementById('eta'); if (!e || !S || view !== 'session') return;
+  const t = new Date(doneAt(toGo) + 3e4).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }); if (e.textContent !== t) e.textContent = t;
+}
+
+/* ---------- a rest that ends while you are somewhere else ---------- */
+/* An iPhone stops the app moments after you leave it, and a web app cannot set an alarm. So on your way out the app tells the sheet how much of the rest is left,
+   and the sheet sends the notification when it is over. If you are back before that, the app calls it off. */
+let away = LS.get('away', null); // what the sheet is counting down for this phone: { id, until }
+const LONGEST = 33e4; // a script in the sheet can run for six minutes at most
+/** What to do next, for the lock screen. */
+function nextWords(p) {
+  const w = p.L.body && p.kind !== 'warm' ? 'Body weight' : p.weight == null ? '' : `${p.weight} ${p.kind === 'warm' ? 'lb' : each(p.L.name)}`, n = p.reps == null ? '' : p.kind === 'out' ? `${p.reps} to beat` : p.kind === 'fail' ? `${p.reps} to go` : some(p.reps, 'rep');
+  return `${p.L.name}, ${setName(p).toLowerCase()}\n${[w, n].filter(Boolean).join(p.kind === 'out' || p.kind === 'fail' ? ', ' : ' \u00d7 ')}`.trim();
+}
+function restAway() {
+  if (away || !S || S.phase !== 'rest' || !conn || conn.demo || !alerts || script < 6 || remindAt.rest === 'off' || !granted()) return;
+  const t = Date.now(), ms = S.until - t; let to = ''; try { to = JSON.parse(alerts.told).sub.endpoint; } catch { /* the sheet does not know this phone yet */ }
+  if (!to || ms < 1000 || ms > LONGEST) return;
+  away = { id: t.toString(36) + Math.random().toString(36).slice(2, 8), until: S.until }; LS.set('away', away);
+  // keepalive: it still goes out when the phone stops the app right after this. The answer only comes when the rest is over, and nobody waits for it.
+  fetch(conn.url, { method: 'POST', keepalive: true, body: JSON.stringify({ key: conn.key, push: { rest: { id: away.id, ms, sent: t, to, title: '\u23f0 Rest is over', body: nextWords(now()) } } }) }).catch(() => {});
+}
+async function restBack() {
+  const a = away; if (!a) return; away = null; LS.set('away', null);
+  navigator.serviceWorker?.ready.then(sw => sw.getNotifications({ tag: 'rest' })).then(list => list.forEach(n => n.close())).catch(() => {}); // you have seen it
+  for (let n = 0; n < 4 && conn && Date.now() < a.until; n++) try { await ask(conn, { push: { rest: { off: a.id } } }); return; } catch { await new Promise(r => setTimeout(r, 1500)); }
+}
 
 /* ---------- phone behaviour: screen stays on, timer chimes ---------- */
 async function hold() { try { if (!wake && navigator.wakeLock && document.visibilityState === 'visible') { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); } } catch { /* not supported */ } }
@@ -1146,7 +1205,8 @@ const fit = (t, most) => String(t).length > most ? h('small', { class: 'long' },
 function topBar() {
   const doneBefore = S.all - S.order.length, bars = h('div', { class: 'bars', role: 'img', 'aria-label': `Lift ${Math.min(S.at + 1 + doneBefore, S.all)} of ${S.all}` });
   S.order.forEach((r, i) => { const p = i === S.at ? now() : null, w = i < S.at ? 100 : p ? Math.min(100, Math.round(S.step / (warmups(p.L).length + (p.kind === 'warm' ? p.L.hi : p.of)) * 100)) : 0; bars.append(h('i', { class: p && S.phase !== 'rest' ? 'on' : null }, h('b', { style: `width:${w}%` }))); });
-  return h('div', { class: 'top' }, bars, h('button', { class: 'x', 'aria-label': 'Workout menu', tap: menu }, '\u2261'));
+  toGo = after();
+  return h('div', { class: 'top' }, bars, h('p', { class: 'eta' }, h('span', {}, 'Finish about'), ' ', h('b', { id: 'eta' })), h('button', { class: 'x', 'aria-label': 'Workout menu', tap: menu }, '\u2261'));
 }
 
 /* ---------- screens ---------- */
@@ -1166,7 +1226,7 @@ function draw() {
   embers = out ? .3 : 0; if (embers) burn();
   if (!same && opening) wait = gates(...opening); else if (fresh) wait = gates(p.L.name, setName(p));
   opening = '';
-  app.replaceChildren(el);
+  app.replaceChildren(el); paintEnd();
   if (!same) arrive(el, back, wait); else if (f === session && racked(el, 0)) el.classList.add('rerack'); if (f === session) growBars(el); else filled = {};
   if (same) el.querySelectorAll('.scroll,.col').forEach((e, i) => { if (tops[i]) e.scrollTop = tops[i]; });
   if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
@@ -1383,7 +1443,7 @@ function restView() {
   return h('div', { class: 'scr split sess resting' }, topBar(), h('div', { class: 'fill lead' }, h('p', { class: 'say' + (S.msg && !S.msg.ok ? ' miss' : ''), 'aria-live': 'polite' }, S.msg ? S.msg.t : ''), h('div', { class: 'ring' }, v, t)), lineup(),
     h('div', { class: 'next' }, h('div', { class: moveOf(p.L.name) ? 'pic' : null }, figure(p.L.name, 'side'), h('p', { class: 'mute' }, `Next: ${setName(p).toLowerCase()}`), h('h2', { class: p.L.name.length > 14 ? 'long' : null }, p.L.name)), h('p', { class: 'goal' }, load, ' ', reps), typeof p.weight === 'number' ? loadBar(p.L.name, p.weight) : null),
     h('button', { class: 'big alt go', tap: () => { unlockAudio(); go(); } }, 'Start next set'),
-    h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); } }, '+30 s'), h('button', { class: 'link', tap: back }, 'Undo'), swapLink()));
+    h('div', { class: 'foot' }, h('button', { class: 'link', tap: () => { S.until = Math.max(S.until, Date.now()) + 30000; S.total += 30; keep(); paint(); paintEnd(); } }, '+30 s'), h('button', { class: 'link', tap: back }, 'Undo'), swapLink()));
 }
 
 /* ---------- the results after a workout ---------- */
@@ -1917,8 +1977,8 @@ function scheme(L) {
 }
 /** What is still to do in one workout, with the changes you already made to it, and about how long it takes. */
 function brief(w, d) {
-  const P = prepFor(w, d), list = agenda(w, d, P), items = list.filter(x => !x.state).map(x => { const o = P.own[x.key], L = x.L; return { ...x, main: o ? !!o.big : !!L.main, plan: o ? `${o.sets} \u00d7 ${o.reps}` : scheme(L), sets: o ? o.sets : L.lo, core: !o && CORE.test(x.name), warm: !o && L.tm && !L.easy }; });
-  const time = items.reduce((t, x) => t + 60 + x.sets * (40 + (x.core ? rests.main : x.main ? rests.aux : rests.acc)) + (x.core && x.warm ? 4 * (30 + rests.warm) : 0), 0);
+  const P = prepFor(w, d), list = agenda(w, d, P), items = list.filter(x => !x.state).map(x => { const o = P.own[x.key], L = x.L; return { ...x, main: o ? !!o.big : !!L.main, plan: o ? `${o.sets} \u00d7 ${o.reps}` : scheme(L), sets: o ? o.sets : likely(L), core: !o && CORE.test(x.name), warm: !o && L.tm && !L.easy }; });
+  const time = items.reduce((t, x) => t + MOVE + x.sets * (SET + (x.core ? rests.main : x.main ? rests.aux : rests.acc)) + (x.core && x.warm ? 4 * (WARM + rests.warm) : 0), 0);
   return { items, whole: list.filter(x => x.state !== 'off').length, minutes: Math.max(5, Math.round(time / 300) * 5) };
 }
 /** The message for each training day, for the next time it comes around. */
@@ -2070,6 +2130,7 @@ function reminders() {
     : !alerts || said === 'Turning on' ? [h('button', { class: 'opt', disabled: telling, tap: alertsOn }, h('span', {}, 'Turn on reminders', h('small', {}, 'Your workout in the morning, and a nudge if it is not done')), h('span', {}, telling ? 'One moment' : 'Off')), said && said !== 'Turning on' && say(said)]
     : [when('am', 'Workout today', 'On training days: what you will lift, with weights, sets and reps. Not sent when it is already done.'), when('pm', 'Not done yet', 'On training days, only when lifts are still open.'),
       h('button', { class: 'opt', role: 'switch', 'aria-checked': String(remindAt.off === 'on'), tap: () => put('off', remindAt.off === 'on' ? 'off' : 'on') }, h('span', {}, 'Make-up on a day off', h('small', {}, 'Once, for a workout you missed this week')), h('span', {}, remindAt.off === 'on' ? 'On' : 'Off')),
+      script >= 6 && h('button', { class: 'opt', role: 'switch', id: 'restcall', 'aria-checked': String(remindAt.rest !== 'off'), tap: () => put('rest', remindAt.rest === 'off' ? 'on' : 'off') }, h('span', {}, 'Rest is over', h('small', {}, 'When the app is not on your screen')), h('span', {}, remindAt.rest === 'off' ? 'Off' : 'On')),
       h('button', { class: 'opt', tap: alertsOn }, h('span', {}, 'Send a test')), h('button', { class: 'opt', tap: alertsOff }, h('span', {}, 'Turn off reminders')), said && say(said)];
   return [h('h2', { style: 'font-size:28px;margin-bottom:8px' }, 'Reminders'), ...kids, h('div', { style: 'height:18px' })];
 }
@@ -2136,7 +2197,7 @@ function connect() {
   const R = [['main', 'Squat, bench, deadlift, OHP'], ['aux', 'Other big lifts'], ['acc', 'Accessories'], ['warm', 'Warm-ups']].map(([id, label]) => { const val = h('span', {}, clock(rests[id])); return h('button', { class: 'opt', tap: () => adjust(label + ', seconds', rests[id], 15, v => { rests[id] = Math.max(15, v); LS.set('rests', rests); val.textContent = clock(rests[id]); save(restsOp()); }) }, h('span', {}, label), val); });
   const mine = tabs.find(t => t.name === conn?.tab), using = tabs.length > 1 ? h('button', { class: 'opt', style: 'margin-bottom:14px', tap: () => busy() || openSheet('Which plan?', ...tabList()) }, h('span', {}, 'Training plan'), h('span', {}, mine ? tabName(mine) : 'Pick one'))
     : conn && !demo && grid.length && !tabs.length ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, 'Your spreadsheet still runs an older Ironhive script. Paste in the new one to use other templates.') : null;
-  const behind = conn && !demo && tabs.length && script < 5 ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, script < 4 ? 'Paste the new script into your spreadsheet, so every set is saved there as you do it.' : 'Paste the new script into your spreadsheet, so you can read and clear your reminders here.') : null;
+  const behind = conn && !demo && tabs.length && script < 6 ? h('p', { class: 'mute', style: 'margin-bottom:14px' }, script < 4 ? 'Paste the new script into your spreadsheet, so every set is saved there as you do it.' : script < 5 ? 'Paste the new script into your spreadsheet, so you can read and clear your reminders here.' : 'Paste the new script into your spreadsheet, so your phone tells you when a rest is over.') : null;
   const [state, words] = syncState(), syncs = h('div', { class: 'acts' },
     demo ? null : [act('pull', 'sync', pullState(), pull), h('p', { class: 'mute', id: 'sync', 'data-state': state }, words), warning()],
     act('renew', 'get', renewState(), renew), version(), h('p', { id: 'news', role: 'status' }, news));
@@ -2160,12 +2221,14 @@ function connect() {
 
 /* ---------- boot ---------- */
 document.addEventListener('visibilitychange', awake);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') restAway(); });
+addEventListener('pagehide', restAway);
 for (const e of ['pageshow', 'focus', 'online']) addEventListener(e, awake);
 for (const e of ['pageshow', 'focus', 'resize']) addEventListener(e, rollAll);
 document.addEventListener('visibilitychange', rollAll);
 addEventListener('offline', () => { if (conn && !conn.demo) { problem ||= 'offline'; tried = Date.now(); paintSync(); } });
 addEventListener('pointerdown', () => { if (S && audio?.state !== 'running') unlockAudio(); }); // after the app was closed, sound needs a touch before it works again
-setInterval(beat, 5000);
+setInterval(beat, 5000); setInterval(paintEnd, 1000);
 if (longOver()) { S = null; past = []; LS.set('session', null); LS.set('undo', past); }
 if (S) view = S.phase === 'end' ? 'done' : 'session';
 const renewed = LS.get('renewed', '');
@@ -2173,6 +2236,6 @@ if (renewed) { localStorage.removeItem('lift.renewed'); if (conn) { view = 'sett
 if (location.search) { opened(location.href); history.replaceState(null, '', location.pathname); }
 navigator.serviceWorker?.addEventListener('message', e => { if (e.data?.go && opened(e.data.go)) { draw(); sync(); } });
 if (caller.on) loadVoice();
-plainIcon(); draw(); loadMoves(); sync();
+plainIcon(); draw(); loadMoves(); sync(); restBack();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.().catch(() => {});

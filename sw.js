@@ -1,6 +1,6 @@
 // Keeps the app itself on the phone so it opens with no signal.
 // Change VERSION whenever you upload new files. It is 'lift-' and the same date and time as RELEASED in app.js.
-const VERSION = 'lift-2026-12-30 15:08';
+const VERSION = 'lift-2026-12-30 18:02';
 // Kept as they are first used, and not fetched again when the app updates. Raise the number if a file in that folder changes.
 const KEPT = { '/moves/': 'moves-1', '/clips/': 'clips-1', '/voice/': 'voice-1' };
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'font.woff2', 'font-i.woff2', 'wear.png', 'grime.png', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
@@ -19,7 +19,7 @@ self.addEventListener('fetch', e => {
 self.addEventListener('push', e => {
   let n = {}; try { n = e.data.json().notification || {}; } catch { /* shown without words */ }
   e.waitUntil(Promise.all([
-    self.registration.showNotification(n.title || 'Ironhive', { body: n.body || '', lang: n.lang, tag: 'ironhive', renotify: true, icon: 'icon-180.png', data: { url: n.navigate || './' } }),
+    self.registration.showNotification(n.title || 'Ironhive', { body: n.body || '', lang: n.lang, tag: n.tag || 'ironhive', renotify: true, icon: 'icon-180.png', data: { url: n.navigate || './' } }),
     n.app_badge && navigator.setAppBadge ? navigator.setAppBadge(Number(n.app_badge) || 1).catch(() => {}) : null
   ]));
 });
